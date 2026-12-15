@@ -40,6 +40,10 @@ try:
     db.execute("ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0")
 except sqlite3.OperationalError:
     pass
+try:
+    db.execute("ALTER TABLE users ADD COLUMN guide_pinned INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
 dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
 
@@ -67,6 +71,26 @@ DONE_KB = Kb(inline_keyboard=[[Btn(text="➡️ Следующее задани�
 WELCOME = (f"Подписывайся на каналы и получай {fmt(REWARD)} за задание.\n"
            f"Награда приходит через {HOLD // 86400} дня, если не отписался.\n"
            f"Бонус {fmt(BONUS)} за каждые {BONUS_EVERY} заданий.")
+
+GUIDE = (f"📌 Как выполнять задания\n\n"
+         f"1. Нажми «{BTN_TASKS}».\n"
+         f"2. Нажми «Выполнить» или «Открыть канал»: откроется канал или бот.\n"
+         f"3. Подпишись на канал или запусти бота, подожди пару секунд.\n"
+         f"4. Вернись сюда и нажми «✅ Проверить».\n"
+         f"5. Награда {fmt(REWARD)} придёт через {HOLD // 86400} дня. Не отписывайся и не блокируй бота, иначе она не придёт.\n\n"
+         f"Не получается или не нравится задание: нажми «Пропустить».\n"
+         f"Бонус {fmt(BONUS)} за каждые {BONUS_EVERY} заданий, вывод подарком от {fmt(MIN_WITHDRAW)}.")
+
+async def send_guide(bot, uid):
+    """Присылает инструкцию и закрепляет её в чате (один раз)."""
+    if q("SELECT guide_pinned FROM users WHERE id=?", uid).fetchone()[0]:
+        return
+    msg = await bot.send_message(uid, GUIDE)
+    q("UPDATE users SET guide_pinned=1 WHERE id=?", uid)
+    try:
+        await bot.pin_chat_message(uid, msg.message_id, disable_notification=True)
+    except TelegramAPIError:
+        pass
 
 async def show(t, text, kb=None):
     """Для сообщений шлём новое, для нажатий на inline-кнопки правим то же сообщение (без мусора)."""
@@ -119,7 +143,8 @@ async def start(m: Message, command: CommandObject):
     a = command.args or ""
     add_user(m.from_user.id, int(a) if a.isdecimal() and len(a) < 16 else None)
     if m.from_user.id == ADMIN or is_verified(m.from_user.id):
-        return await m.answer(WELCOME, reply_markup=MENU_KB)
+        await m.answer(WELCOME, reply_markup=MENU_KB)
+        return await send_guide(m.bot, m.from_user.id)
     text, kb = new_captcha(m.from_user.id)
     await m.answer(text, reply_markup=kb)
 
@@ -140,6 +165,7 @@ async def cap(c: CallbackQuery):
         q("DELETE FROM captcha WHERE user_id=?", uid)
         await show(c, "Проверка пройдена ✅")
         await c.message.answer(WELCOME, reply_markup=MENU_KB)
+        await send_guide(c.bot, uid)
         return await c.answer()
     wrong += 1
     if wrong >= 5:
@@ -153,11 +179,7 @@ async def cap(c: CallbackQuery):
 # ---------- меню ----------
 @dp.message(F.text == BTN_HELP)
 async def help_(m: Message):
-    await m.answer(f"1. Открой «{BTN_TASKS}», подпишись на канал и нажми «Проверить».\n"
-                   f"2. За каждое задание {fmt(REWARD)}, награда приходит через {HOLD // 86400} дня.\n"
-                   f"3. Не отписывайся: иначе награда не придёт.\n"
-                   f"4. Бонус {fmt(BONUS)} за каждые {BONUS_EVERY} заданий.\n"
-                   f"5. Звёзды можно вывести подарком от {fmt(MIN_WITHDRAW)}.")
+    await m.answer(GUIDE)
 
 @dp.message(F.text == BTN_BAL)
 async def me(m: Message):
@@ -195,7 +217,7 @@ async def db_task(c):
         kb = Kb(inline_keyboard=[[Btn(text="Выполнить", url=task["link"])],
                                  [Btn(text="✅ Проверить", callback_data=f"db:check:{sid}")],
                                  [Btn(text="Пропустить", callback_data=f"db:skip:{sid}")]])
-        await show(c, f"Задание: {task['title']}", kb)
+        await show(c, f"Задание: {task['title']}\n\nНажми «Выполнить», потом вернись и нажми «Проверить».", kb)
         return True
     except Exception:
         logging.exception("darkboost next")
