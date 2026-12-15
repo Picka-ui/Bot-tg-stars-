@@ -1,11 +1,11 @@
-import asyncio, hashlib, hmac, json, logging, os, sqlite3, time
+import asyncio, hashlib, hmac, json, logging, os, random, sqlite3, time
 
 from aiohttp import ClientSession, ClientTimeout, web
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (CallbackQuery, InlineKeyboardButton as Btn,
+from aiogram.types import (CallbackQuery, KeyboardButton, ReplyKeyboardMarkup, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup as Kb, LabeledPrice, Message, PreCheckoutQuery)
 
 TOKEN = os.environ["BOT_TOKEN"]
@@ -18,6 +18,8 @@ PORT = int(os.getenv("PORT", "8080"))
 REWARD = 4
 REF_BONUS = 10        # бонус пригласившему
 REF_NEED = 5          # после скольких заданий друга
+BONUS_EVERY = 10      # бонус за каждые N заданий
+BONUS = 10            # размер бонуса: 1 ⭐
 HOLD = 3 * 86400      # проверка отписки
 MIN_WITHDRAW = 150    # вывод от 15 ⭐
 
@@ -31,8 +33,13 @@ CREATE TABLE IF NOT EXISTS claims(user_id INTEGER, task_id INTEGER, status TEXT,
   PRIMARY KEY(user_id, task_id));
 CREATE TABLE IF NOT EXISTS withdrawals(id INTEGER PRIMARY KEY, user_id INTEGER, gift_id TEXT,
   stars INTEGER, status TEXT, created INTEGER);
+CREATE TABLE IF NOT EXISTS captcha(user_id INTEGER PRIMARY KEY, answer TEXT, wrong INTEGER DEFAULT 0, until INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS links(session_id INTEGER PRIMARY KEY, user_id INTEGER, link TEXT);
 """)
+try:
+    db.execute("ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
 dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
 
@@ -47,33 +54,125 @@ def add_user(uid, ref=None):
         ref = None
     q("INSERT OR IGNORE INTO users(id, ref) VALUES(?,?)", uid, ref)
 
-MENU = Kb(inline_keyboard=[
-    [Btn(text="⭐ Задания", callback_data="tasks")],
-    [Btn(text="🎁 Вывести подарком", callback_data="gifts")],
-    [Btn(text="👤 Баланс", callback_data="me"), Btn(text="👥 Друзья", callback_data="ref")],
-])
+BTN_TASKS, BTN_BAL, BTN_REF = "⭐ Задания", "💰 Баланс", "👥 Рефералы"
+BTN_GIFT, BTN_HELP = "🎁 Вывод подарком", "ℹ️ Как это работает"
+MENU_KB = ReplyKeyboardMarkup(keyboard=[
+    [KeyboardButton(text=BTN_TASKS)],
+    [KeyboardButton(text=BTN_BAL), KeyboardButton(text=BTN_REF)],
+    [KeyboardButton(text=BTN_GIFT)],
+    [KeyboardButton(text=BTN_HELP)],
+], resize_keyboard=True, is_persistent=True)
+BACK_KB = None
+DONE_KB = Kb(inline_keyboard=[[Btn(text="➡️ Следующее задание", callback_data="tasks")]])
+WELCOME = (f"Подписывайся на каналы и получай {fmt(REWARD)} за задание.\n"
+           f"Награда приходит через {HOLD // 86400} дня, если не отписался.\n"
+           f"Бонус {fmt(BONUS)} за каждые {BONUS_EVERY} заданий.")
+
+async def show(t, text, kb=None):
+    """Для сообщений шлём новое, для нажатий на inline-кнопки правим то же сообщение (без мусора)."""
+    if isinstance(t, Message):
+        return await t.answer(text, reply_markup=kb)
+    try:
+        await t.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):
+            await t.message.answer(text, reply_markup=kb)
+
+# ---------- проверка на человека ----------
+EMOJI = ["🍎", "🚗", "🐶", "⭐", "🎈", "🍕", "🔥", "🌳", "🎁", "🐱"]
+
+def is_verified(uid):
+    r = q("SELECT verified FROM users WHERE id=?", uid).fetchone()
+    return bool(r and r[0])
+
+def new_captcha(uid):
+    opts = random.sample(EMOJI, 6)
+    ans = random.choice(opts)
+    q("""INSERT INTO captcha(user_id, answer) VALUES(?,?)
+         ON CONFLICT(user_id) DO UPDATE SET answer=excluded.answer""", uid, ans)
+    kb = Kb(inline_keyboard=[[Btn(text=e, callback_data=f"cap:{e}") for e in opts[:3]],
+                             [Btn(text=e, callback_data=f"cap:{e}") for e in opts[3:]]])
+    return f"Подтверди, что ты не бот: нажми {ans}", kb
+
+class Guard(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        u = event.from_user
+        if u is None or u.id == ADMIN or is_verified(u.id):
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery) and (event.data or "").startswith("cap:"):
+            return await handler(event, data)
+        if isinstance(event, Message) and (event.text or "").startswith("/start"):
+            return await handler(event, data)
+        add_user(u.id)
+        text, kb = new_captcha(u.id)
+        if isinstance(event, CallbackQuery):
+            await show(event, text, kb)
+            await event.answer()
+        else:
+            await event.answer(text, reply_markup=kb)
+
+dp.message.outer_middleware(Guard())
+dp.callback_query.outer_middleware(Guard())
 
 @dp.message(CommandStart())
 async def start(m: Message, command: CommandObject):
     a = command.args or ""
     add_user(m.from_user.id, int(a) if a.isdecimal() and len(a) < 16 else None)
-    await m.answer(f"Подписывайся на каналы и получай {fmt(REWARD)} за задание.\n"
-                   f"Награда приходит через {HOLD // 86400} дня, если не отписался.", reply_markup=MENU)
+    if m.from_user.id == ADMIN or is_verified(m.from_user.id):
+        return await m.answer(WELCOME, reply_markup=MENU_KB)
+    text, kb = new_captcha(m.from_user.id)
+    await m.answer(text, reply_markup=kb)
 
-@dp.callback_query(F.data == "me")
-async def me(c: CallbackQuery):
-    add_user(c.from_user.id)
-    bal = q("SELECT balance FROM users WHERE id=?", c.from_user.id).fetchone()[0]
-    wait = q("SELECT COUNT(*) FROM claims WHERE user_id=? AND status='hold'", c.from_user.id).fetchone()[0]
-    await c.message.answer(f"Баланс: {fmt(bal)}\nНа проверке: {fmt(wait * REWARD)}", reply_markup=MENU)
-    await c.answer()
+@dp.callback_query(F.data.startswith("cap:"))
+async def cap(c: CallbackQuery):
+    uid, choice = c.from_user.id, c.data[4:]
+    add_user(uid)
+    row = q("SELECT answer, wrong, until FROM captcha WHERE user_id=?", uid).fetchone()
+    if not row:
+        text, kb = new_captcha(uid)
+        await show(c, text, kb)
+        return await c.answer()
+    answer, wrong, until = row
+    if until > time.time():
+        return await c.answer("Слишком много ошибок, подожди минуту", show_alert=True)
+    if choice == answer:
+        q("UPDATE users SET verified=1 WHERE id=?", uid)
+        q("DELETE FROM captcha WHERE user_id=?", uid)
+        await show(c, "Проверка пройдена ✅")
+        await c.message.answer(WELCOME, reply_markup=MENU_KB)
+        return await c.answer()
+    wrong += 1
+    if wrong >= 5:
+        q("UPDATE captcha SET wrong=0, until=? WHERE user_id=?", int(time.time()) + 60, uid)
+        return await c.answer("Слишком много ошибок, подожди минуту", show_alert=True)
+    q("UPDATE captcha SET wrong=? WHERE user_id=?", wrong, uid)
+    text, kb = new_captcha(uid)
+    await show(c, text, kb)
+    await c.answer("Неверно, попробуй ещё")
 
-@dp.callback_query(F.data == "ref")
-async def ref(c: CallbackQuery, bot: Bot):
+# ---------- меню ----------
+@dp.message(F.text == BTN_HELP)
+async def help_(m: Message):
+    await m.answer(f"1. Открой «{BTN_TASKS}», подпишись на канал и нажми «Проверить».\n"
+                   f"2. За каждое задание {fmt(REWARD)}, награда приходит через {HOLD // 86400} дня.\n"
+                   f"3. Не отписывайся: иначе награда не придёт.\n"
+                   f"4. Бонус {fmt(BONUS)} за каждые {BONUS_EVERY} заданий.\n"
+                   f"5. Звёзды можно вывести подарком от {fmt(MIN_WITHDRAW)}.")
+
+@dp.message(F.text == BTN_BAL)
+async def me(m: Message):
+    add_user(m.from_user.id)
+    bal, done = q("SELECT balance, done FROM users WHERE id=?", m.from_user.id).fetchone()
+    wait = q("SELECT COUNT(*) FROM claims WHERE user_id=? AND status='hold'", m.from_user.id).fetchone()[0]
+    left = BONUS_EVERY - done % BONUS_EVERY
+    await m.answer(f"Баланс: {fmt(bal)}\nНа проверке: {fmt(wait * REWARD)}\n"
+                   f"Выполнено заданий: {done}\nДо бонуса {fmt(BONUS)}: ещё {left}")
+
+@dp.message(F.text == BTN_REF)
+async def ref(m: Message, bot: Bot):
     name = (await bot.me()).username
-    await c.message.answer(f"{fmt(REF_BONUS)} за друга после {REF_NEED} его заданий:\n"
-                           f"https://t.me/{name}?start={c.from_user.id}")
-    await c.answer()
+    await m.answer(f"{fmt(REF_BONUS)} за друга после {REF_NEED} его заданий:\n"
+                   f"https://t.me/{name}?start={m.from_user.id}")
 
 async def subscribed(bot, chat, uid):
     m = await bot.get_chat_member(chat, uid)
@@ -94,9 +193,9 @@ async def db_task(c):
             return False
         sid, task = data["session_id"], data["task"]
         kb = Kb(inline_keyboard=[[Btn(text="Выполнить", url=task["link"])],
-                                 [Btn(text="Проверить", callback_data=f"db:check:{sid}")],
+                                 [Btn(text="✅ Проверить", callback_data=f"db:check:{sid}")],
                                  [Btn(text="Пропустить", callback_data=f"db:skip:{sid}")]])
-        await c.message.answer(f"Задание: {task['title']}", reply_markup=kb)
+        await show(c, f"Задание: {task['title']}", kb)
         return True
     except Exception:
         logging.exception("darkboost next")
@@ -114,15 +213,16 @@ async def db_step(c: CallbackQuery):
         return await c.answer("Сервис не отвечает, попробуй позже", show_alert=True)
     logging.info("darkboost %s %s: %s", action, sid, data)
     if action == "skip":
-        await c.answer("Пропущено")
-        return await c.message.delete()
+        await c.answer()
+        return await send_task(c)
     if data.get("status") != "ok":
         return await c.answer("Пока не выполнено", show_alert=True)
     if not data.get("rewarded"):
         return await c.answer("Выполнено, но сервис пока не начислил оплату", show_alert=True)
     # задания DarkBoost храним с отрицательным task_id
     q("INSERT OR IGNORE INTO claims VALUES(?,?,'hold',?)", uid, -sid, int(time.time()) + HOLD)
-    await c.answer(f"Засчитано, награда через {HOLD // 86400} дня", show_alert=True)
+    await show(c, f"Выполнено ✅\nНаграда придёт через {HOLD // 86400} дня.", DONE_KB)
+    await c.answer()
 
 async def hook(request):
     raw = await request.read()
@@ -138,49 +238,73 @@ async def hook(request):
           e["user_id"], e["user_id"], e["offer_link"])
     return web.json_response({"ok": True})
 
+async def send_task(c: CallbackQuery):
+    uid = c.from_user.id
+    bot = c.bot
+    if DB_KEY and await db_task(c):
+        return
+    for _ in range(5):
+        row = q("""SELECT id, url, chat FROM tasks t WHERE active=1
+            AND NOT EXISTS(SELECT 1 FROM claims WHERE user_id=? AND task_id=t.id AND status!='open')
+            AND slots > (SELECT COUNT(*) FROM claims WHERE task_id=t.id AND status IN ('hold','paid'))
+            ORDER BY RANDOM() LIMIT 1""", uid).fetchone()
+        if not row:
+            return await show(c, "Заданий пока нет, загляни позже.", BACK_KB)
+        try:
+            already = await subscribed(bot, row[2], uid)
+        except TelegramAPIError:
+            return await show(c, "Не получилось загрузить задание, попробуй позже.", BACK_KB)
+        if already:   # уже подписан до задания: такое не оплачиваем
+            q("INSERT OR REPLACE INTO claims VALUES(?,?,'skip',0)", uid, row[0])
+            continue
+        q("INSERT OR REPLACE INTO claims VALUES(?,?,'open',0)", uid, row[0])
+        kb = Kb(inline_keyboard=[[Btn(text="Открыть канал", url=row[1])],
+                                 [Btn(text="✅ Проверить", callback_data=f"check:{row[0]}")],
+                                 [Btn(text="Пропустить", callback_data=f"skip:{row[0]}")]])
+        return await show(c, "Подпишись на канал и нажми «Проверить».", kb)
+    await show(c, "Заданий пока нет, загляни позже.", BACK_KB)
+
+@dp.message(F.text == BTN_TASKS)
+async def tasks_msg(m: Message):
+    add_user(m.from_user.id)
+    await send_task(m)
+
 @dp.callback_query(F.data == "tasks")
 async def tasks(c: CallbackQuery):
     add_user(c.from_user.id)
-    if DB_KEY and await db_task(c):
-        return await c.answer()
-    row = q("""SELECT id, url FROM tasks t WHERE active=1
-        AND NOT EXISTS(SELECT 1 FROM claims WHERE user_id=? AND task_id=t.id AND status!='open')
-        AND slots > (SELECT COUNT(*) FROM claims WHERE task_id=t.id AND status!='open')
-        ORDER BY RANDOM() LIMIT 1""", c.from_user.id).fetchone()
-    if not row:
-        await c.message.answer("Заданий пока нет, загляни позже.", reply_markup=MENU)
-    else:
-        await c.message.answer("Сначала нажми «Начать», потом подпишись на канал.", reply_markup=Kb(
-            inline_keyboard=[[Btn(text="Начать", callback_data=f"open:{row[0]}")]]))
+    await send_task(c)
     await c.answer()
 
-@dp.callback_query(F.data.startswith(("open:", "check:")))
-async def task_step(c: CallbackQuery, bot: Bot):
-    step, tid = c.data.split(":")
-    uid, tid = c.from_user.id, int(tid)
-    task = q("SELECT chat, url, slots FROM tasks WHERE id=? AND active=1", tid).fetchone()
+@dp.callback_query(F.data.startswith("skip:"))
+async def skip(c: CallbackQuery):
+    q("UPDATE claims SET status='skip' WHERE user_id=? AND task_id=? AND status='open'",
+      c.from_user.id, int(c.data[5:]))
+    await send_task(c)
+    await c.answer()
+
+@dp.callback_query(F.data.startswith("check:"))
+async def check(c: CallbackQuery, bot: Bot):
+    uid, tid = c.from_user.id, int(c.data[6:])
+    task = q("SELECT chat, slots FROM tasks WHERE id=? AND active=1", tid).fetchone()
     if not task:
-        return await c.answer("Задание закрыто", show_alert=True)
+        await c.answer("Задание закрыто", show_alert=True)
+        return await send_task(c)
+    if not q("SELECT 1 FROM claims WHERE user_id=? AND task_id=? AND status='open'", uid, tid).fetchone():
+        return await c.answer("Это задание уже учтено", show_alert=True)
     try:
         sub = await subscribed(bot, task[0], uid)
     except TelegramAPIError:
         return await c.answer("Не получилось проверить, попробуй позже", show_alert=True)
-    if step == "open":
-        if sub:
-            return await c.answer("Ты уже подписан, это задание не засчитается", show_alert=True)
-        q("INSERT OR IGNORE INTO claims VALUES(?,?,'open',0)", uid, tid)
-        await c.message.edit_text("Подпишись и нажми «Проверить».", reply_markup=Kb(inline_keyboard=[
-            [Btn(text="Открыть канал", url=task[1])],
-            [Btn(text="Проверить", callback_data=f"check:{tid}")]]))
-        return await c.answer()
     if not sub:
         return await c.answer("Подписки не вижу", show_alert=True)
-    used = q("SELECT COUNT(*) FROM claims WHERE task_id=? AND status!='open'", tid).fetchone()[0]
-    if used >= task[2]:
-        return await c.answer("Места закончились", show_alert=True)
-    cur = q("UPDATE claims SET status='hold', due=? WHERE user_id=? AND task_id=? AND status='open'",
-            int(time.time()) + HOLD, uid, tid)
-    await c.answer("Засчитано, награда после проверки" if cur.rowcount else "Уже учтено", show_alert=True)
+    used = q("SELECT COUNT(*) FROM claims WHERE task_id=? AND status IN ('hold','paid')", tid).fetchone()[0]
+    if used >= task[1]:
+        await c.answer("Места закончились", show_alert=True)
+        return await send_task(c)
+    q("UPDATE claims SET status='hold', due=? WHERE user_id=? AND task_id=? AND status='open'",
+      int(time.time()) + HOLD, uid, tid)
+    await show(c, f"Выполнено ✅\nНаграда придёт через {HOLD // 86400} дня.", DONE_KB)
+    await c.answer()
 
 def credit(uid, tid):
     with db:
@@ -190,6 +314,8 @@ def credit(uid, tid):
             return
         q("UPDATE users SET balance=balance+?, done=done+1 WHERE id=?", REWARD, uid)
         done, ref_id = q("SELECT done, ref FROM users WHERE id=?", uid).fetchone()
+        if done % BONUS_EVERY == 0:
+            q("UPDATE users SET balance=balance+? WHERE id=?", BONUS, uid)
         if done == REF_NEED and ref_id:
             q("UPDATE users SET balance=balance+? WHERE id=?", REF_BONUS, ref_id)
 
@@ -211,18 +337,18 @@ async def checker(bot: Bot):
             await asyncio.sleep(0.1)
         await asyncio.sleep(300)
 
-@dp.callback_query(F.data == "gifts")
-async def gifts(c: CallbackQuery, bot: Bot):
-    add_user(c.from_user.id)
-    bal = q("SELECT balance FROM users WHERE id=?", c.from_user.id).fetchone()[0]
+@dp.message(F.text == BTN_GIFT)
+async def gifts(m: Message, bot: Bot):
+    add_user(m.from_user.id)
+    bal = q("SELECT balance FROM users WHERE id=?", m.from_user.id).fetchone()[0]
     if bal < MIN_WITHDRAW:
-        return await c.answer(f"Вывод от {fmt(MIN_WITHDRAW)}, у тебя {fmt(bal)}", show_alert=True)
-    items = [g for g in (await bot.get_available_gifts()).gifts if g.remaining_count != 0 and g.star_count * 10 >= MIN_WITHDRAW]
+        return await m.answer(f"Вывод от {fmt(MIN_WITHDRAW)}, у тебя {fmt(bal)}.")
+    items = [g for g in (await bot.get_available_gifts()).gifts
+             if g.remaining_count != 0 and g.star_count * 10 >= MIN_WITHDRAW]
     items.sort(key=lambda g: g.star_count)
     rows = [[Btn(text=f"{g.sticker.emoji or '🎁'} {g.star_count} ⭐", callback_data=f"buy:{g.id}")]
             for g in items[:20]]
-    await c.message.answer("Выбери подарок:", reply_markup=Kb(inline_keyboard=rows))
-    await c.answer()
+    await m.answer(f"Выбери подарок. Твой баланс: {fmt(bal)}", reply_markup=Kb(inline_keyboard=rows))
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy(c: CallbackQuery, bot: Bot):
@@ -242,16 +368,16 @@ async def buy(c: CallbackQuery, bot: Bot):
     except (TelegramBadRequest, TelegramForbiddenError) as e:
         q("UPDATE users SET balance=balance+? WHERE id=?", cost, uid)
         q("UPDATE withdrawals SET status='failed' WHERE id=?", wid)
-        await c.message.answer("Не вышло отправить, звёзды вернул. Попробуй позже.")
+        await show(c, "Не вышло отправить, звёзды вернул. Попробуй позже.", BACK_KB)
         await bot.send_message(ADMIN, f"Вывод #{wid} не прошёл: {e.message}")
     except Exception:
         # неизвестно, ушёл ли подарок: не возвращаем автоматически
         logging.exception("gift %s", wid)
-        await c.message.answer("Заявка на проверке у админа.")
+        await show(c, "Заявка на проверке у админа.", BACK_KB)
         await bot.send_message(ADMIN, f"Проверь вывод #{wid}, юзер {uid}, {gift.star_count} ⭐")
     else:
         q("UPDATE withdrawals SET status='sent' WHERE id=?", wid)
-        await c.message.answer("Подарок отправлен 🎁")
+        await show(c, "Подарок отправлен 🎁", BACK_KB)
 
 admin = F.from_user.id == ADMIN
 
@@ -286,6 +412,10 @@ async def stats(m: Message, bot: Bot):
     users, debt = q("SELECT COUNT(*), COALESCE(SUM(balance),0) FROM users").fetchone()
     stars = (await bot.get_my_star_balance()).amount
     await m.answer(f"Юзеров: {users}\nДолг юзерам: {fmt(debt)}\nНа балансе бота: {stars} ⭐")
+
+@dp.message(F.text)
+async def fallback(m: Message):
+    await m.answer("Выбери действие в меню внизу 👇", reply_markup=MENU_KB)
 
 async def main():
     logging.basicConfig(level=logging.INFO)
