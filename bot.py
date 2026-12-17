@@ -26,7 +26,7 @@ CHANNEL_URL = os.getenv("CHANNEL_URL") or (f"https://t.me/{CHANNEL.lstrip('@')}"
 SUPPORT = os.getenv("SUPPORT_USERNAME", "Zabivaka68")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KotFreeStarsBot")
 WITHDRAW_HOURS = int(os.getenv("WITHDRAW_DELAY_HOURS", "0"))   # 0 = подарок уходит сразу
-HOLD_DAYS = int(os.getenv("HOLD_DAYS", "0"))                    # 0 = звёзды на баланс сразу
+HOLD_DAYS = 0                                                   # удержания нет: звёзды сразу на баланс
 PAYOUT_CHANNEL = os.getenv("PAYOUT_CHANNEL", "")                # канал выплат, например @KotPayouts (бот админ канала)
 PAYOUT_URL = os.getenv("PAYOUT_URL") or (f"https://t.me/{PAYOUT_CHANNEL.lstrip('@')}" if PAYOUT_CHANNEL.startswith("@") else "")
 PROJECTS = [("🧽 Squidward Gift", os.getenv("PROJECT_SQUIDWARD", "SquidwardGift_bot")),
@@ -95,6 +95,8 @@ for name, ddl in USER_COLS:
         db.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
 if "due" not in {r["name"] for r in db.execute("PRAGMA table_info(withdrawals)")}:
     db.execute("ALTER TABLE withdrawals ADD COLUMN due INTEGER DEFAULT 0")
+if "via" not in {r["name"] for r in db.execute("PRAGMA table_info(withdrawals)")}:
+    db.execute("ALTER TABLE withdrawals ADD COLUMN via TEXT DEFAULT ''")
 if "last_check" not in {r["name"] for r in db.execute("PRAGMA table_info(cl)")}:
     db.execute("ALTER TABLE cl ADD COLUMN last_check INTEGER DEFAULT 0")
 db.executescript("""
@@ -546,15 +548,22 @@ async def http_post(url, payload, headers):
 MG_DONE = {"completed", "complete", "done", "success", "confirmed", "paid", "approved", "ok", "subscribed"}
 
 
+MG_ERR = ""
+
+
 async def mg_call(path, payload):
+    global MG_ERR
     try:
         j = await http_post("https://api.mgram.biz" + path, payload, {"Authorization": f"Bearer {MG_KEY}"})
-    except Exception:
+    except Exception as e:
         logging.exception("mgram %s", path)
+        MG_ERR = f"{type(e).__name__}: {e}"[:250]
         return None
     logging.info("mgram %s -> %s", path, j)
     if not isinstance(j, dict) or j.get("ok") is False:
+        MG_ERR = str(j)[:300]
         return None
+    MG_ERR = ""
     d = j.get("data", j)
     return d if isinstance(d, dict) else None
 
@@ -849,6 +858,15 @@ async def do_skip(c: CallbackQuery, tkey, toast=None):
 
 
 # ======================= НАЧИСЛЕНИЯ, ШТРАФЫ =======================
+def release_holds():
+    """Удержания больше нет: всё, что висело «на проверке», уходит на баланс."""
+    n = 0
+    for r in q("SELECT user_id, tkey FROM cl WHERE status='hold'").fetchall():
+        credit(r["user_id"], r["tkey"])
+        n += 1
+    return n
+
+
 def credit(uid, tkey):
     with tx():
         c = q("SELECT onboarding FROM cl WHERE user_id=? AND tkey=? AND status='hold'", uid, tkey).fetchone()
@@ -941,15 +959,7 @@ async def monitor(bot):
 async def checker(bot):
     while True:
         try:
-            for r in q("SELECT user_id, tkey FROM cl WHERE status='hold' AND due<=?", int(time.time())).fetchall():
-                try:
-                    if await still_ok(bot, r["user_id"], r["tkey"]) is False:
-                        await penalize_notify(r["user_id"], r["tkey"])
-                    else:
-                        credit(r["user_id"], r["tkey"])
-                except Exception:
-                    logging.exception("check %s", dict(r))
-                await asyncio.sleep(0.05)
+            release_holds()
             await monitor(bot)
             await process_withdrawals(bot)
         except Exception:
@@ -1300,32 +1310,51 @@ async def post_payout(bot, text):
         await notify(bot, PAYOUT_CHANNEL, text)
 
 
+async def fail_withdrawal(bot, w, reason):
+    wid, uid = w["id"], w["user_id"]
+    with tx():
+        q("UPDATE withdrawals SET status='failed' WHERE id=?", wid)
+        add_balance(uid, w["stars"] * STAR, f"возврат: вывод №{wid} не прошёл")
+    await notify(bot, uid, f"Заявка №{wid}: не получилось отправить ({wd_label(w)}), звёзды вернул на баланс. "
+                           "Попробуй вывести ещё раз.")
+    await notify(bot, ADMIN, f"Вывод №{wid} не прошёл: {reason}")
+    return "failed"
+
+
 async def pay_withdrawal(bot, wid, notify_ok=True):
-    """Отправляет подарок по заявке. Возвращает sent | failed | check | None."""
+    """Отправляет подарок по заявке: с твоего аккаунта, если он подключён, иначе от бота.
+    Возвращает sent | failed | check | None."""
     if not q("UPDATE withdrawals SET status='sending' WHERE id=? AND status='pending'", wid).rowcount:
         return None
     w = q("SELECT * FROM withdrawals WHERE id=?", wid).fetchone()
-    uid = w["user_id"]
+    uid, via = w["user_id"], "bot"
     try:
         if w["gift_id"].startswith("prem:"):
             await bot.gift_premium_subscription(user_id=uid, month_count=int(w["gift_id"].split(":")[1]),
                                                 star_count=w["stars"])
         else:
-            await bot.send_gift(gift_id=w["gift_id"], user_id=uid)
+            sent = False
+            if ub_ready():
+                try:
+                    await ub_send_gift(uid, get_user(uid)["username"], w["gift_id"])
+                    sent, via = True, "account"
+                except UbNoPeer:
+                    logging.info("аккаунт не видит пользователя %s (нет @username): отправляю от бота", uid)
+                except UbBalance:
+                    return await fail_withdrawal(bot, w, "на твоём аккаунте не хватает звёзд, пополни их в Telegram")
+                except Exception as e:
+                    logging.exception("userbot gift")
+                    return await fail_withdrawal(bot, w, f"аккаунт не смог отправить: {str(e)[:150]}")
+            if not sent:
+                await bot.send_gift(gift_id=w["gift_id"], user_id=uid)
     except (TelegramBadRequest, TelegramForbiddenError) as e:
-        with tx():
-            q("UPDATE withdrawals SET status='failed' WHERE id=?", wid)
-            add_balance(uid, w["stars"] * STAR, f"возврат: вывод №{wid} не прошёл")
-        await notify(bot, uid, f"Заявка №{wid}: не получилось отправить ({wd_label(w)}), звёзды вернул на баланс. "
-                               "Попробуй вывести ещё раз.")
-        await notify(bot, ADMIN, f"Вывод №{wid} не прошёл: {e.message}\n(если BALANCE_TOO_LOW: пополни звёзды бота /topup)")
-        return "failed"
+        return await fail_withdrawal(bot, w, f"{e.message} (если BALANCE_TOO_LOW: пополни звёзды бота /topup)")
     except Exception:
         logging.exception("gift %s", wid)   # неизвестно, ушёл ли подарок: автоматически не возвращаем
         q("UPDATE withdrawals SET status='check' WHERE id=?", wid)
         await notify(bot, ADMIN, f"Проверь вывод №{wid}, юзер {uid}, {w['stars']} ⭐ (статус check)")
         return "check"
-    q("UPDATE withdrawals SET status='sent' WHERE id=?", wid)
+    q("UPDATE withdrawals SET status='sent', via=? WHERE id=?", via, wid)
     if notify_ok:
         await notify(bot, uid, f"🎁 Заявка №{wid}: {wd_label(w)} отправлен! Проверь профиль.")
     await post_payout(bot, f"✅ Выплата №{wid}\n👤 {mask_name(get_user(uid))}\n🎁 {wd_label(w)}")
@@ -1433,8 +1462,179 @@ async def scheduler(bot):
         await asyncio.sleep(30)
 
 
+admin = F.from_user.id.in_(ADMINS)   # фильтр: команды и кнопки только для твоего ID
+
+
+# ======================= ПОДАРКИ С ТВОЕГО АККАУНТА (Telethon) =======================
+try:
+    from telethon import TelegramClient, functions, errors as tl_errors, types as tl_types
+    from telethon.sessions import StringSession
+except ImportError:   # без Telethon бот работает, подарки уходят от самого бота
+    TelegramClient = StringSession = functions = tl_errors = tl_types = None
+
+API_ID = os.getenv("TG_API_ID", "")
+API_HASH = os.getenv("TG_API_HASH", "")
+UB = {"client": None, "phone": None, "hash": None, "ok": False}
+
+
+class UbNoPeer(Exception):
+    """Аккаунт не может найти получателя (у него нет @username и он не писал аккаунту)."""
+
+
+class UbBalance(Exception):
+    """На аккаунте не хватает звёзд."""
+
+
+def ub_configured():
+    return bool(TelegramClient and API_ID and API_HASH)
+
+
+def ub_ready():
+    return bool(UB["client"] and UB["ok"])
+
+
+async def ub_start():
+    """Подключаем сохранённую сессию аккаунта при запуске бота."""
+    sess = get_meta("ub_session")
+    if not (ub_configured() and sess):
+        return False
+    try:
+        c = TelegramClient(StringSession(sess), int(API_ID), API_HASH)
+        await c.connect()
+        UB["client"], UB["ok"] = c, await c.is_user_authorized()
+    except Exception:
+        logging.exception("userbot start")
+        return False
+    logging.info("аккаунт для подарков подключён: %s", UB["ok"])
+    return UB["ok"]
+
+
+async def ub_peer(uid, username):
+    for key in ([username] if username else []) + [uid]:
+        try:
+            return await UB["client"].get_input_entity(key)
+        except Exception:
+            continue
+    raise UbNoPeer()
+
+
+async def ub_pay(invoice):
+    c = UB["client"]
+    try:
+        form = await c(functions.payments.GetPaymentFormRequest(invoice=invoice))
+        await c(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
+    except tl_errors.RPCError as e:
+        if "BALANCE_TOO_LOW" in str(e):
+            raise UbBalance(str(e))
+        raise
+    return form
+
+
+async def ub_send_gift(uid, username, gift_id):
+    peer = await ub_peer(uid, username)
+    await ub_pay(tl_types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=False))
+
+
+async def ub_buy_nft(slug, uid, username, max_stars):
+    """Покупает NFT с рынка и сразу дарит получателю. Цена не должна превышать подтверждённую."""
+    peer = await ub_peer(uid, username)
+    inv = tl_types.InputInvoiceStarGiftResale(slug=slug, to_id=peer)
+    c = UB["client"]
+    form = await c(functions.payments.GetPaymentFormRequest(invoice=inv))
+    price = sum(p.amount for p in form.invoice.prices)
+    if price > max_stars:
+        raise ValueError(f"цена на рынке {price} ⭐ выше подтверждённой {max_stars:g} ⭐")
+    await c(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=inv))
+    return price
+
+
+async def ub_finish(m: Message):
+    c = UB["client"]
+    set_meta("ub_session", c.session.save())
+    UB["ok"] = True
+    me = await c.get_me()
+    await m.answer(f"✅ Аккаунт подключён: {getattr(me, 'first_name', '')}. Подарки теперь уходят с него. "
+                   "Следи, чтобы на нём были звёзды (проверка: /ub_status).")
+
+
+@dp.message(Command("ub_login"), admin)
+async def ub_login(m: Message, command: CommandObject):
+    if not ub_configured():
+        return await m.answer("Нужны переменные TG_API_ID и TG_API_HASH (my.telegram.org → API development tools) "
+                              "и пакет telethon в requirements.txt.")
+    phone = (command.args or "").replace(" ", "")
+    if not re.fullmatch(r"\+?\d{9,15}", phone):
+        return await m.answer("/ub_login +79991234567: номер аккаунта, с которого будут уходить подарки")
+    phone = "+" + phone.lstrip("+")
+    if UB["client"]:
+        with contextlib.suppress(Exception):
+            await UB["client"].disconnect()
+    c = TelegramClient(StringSession(), int(API_ID), API_HASH)
+    await c.connect()
+    try:
+        sent = await c.send_code_request(phone)
+    except Exception as e:
+        return await m.answer(f"Не вышло запросить код: {e}")
+    UB.update(client=c, phone=phone, hash=sent.phone_code_hash, ok=False)
+    await m.answer("Код отправлен тебе в Telegram. Пришли его так: /ub_code 1 2 3 4 5 (цифры через пробел, "
+                   "иначе Telegram блокирует код). Сообщение с кодом я сразу удалю.")
+
+
+@dp.message(Command("ub_code"), admin)
+async def ub_code(m: Message, command: CommandObject):
+    with contextlib.suppress(Exception):
+        await m.delete()
+    c = UB["client"]
+    if not (c and UB["hash"]):
+        return await m.answer("Сначала /ub_login +номер")
+    try:
+        await c.sign_in(UB["phone"], re.sub(r"\D", "", command.args or ""), phone_code_hash=UB["hash"])
+    except tl_errors.SessionPasswordNeededError:
+        return await m.answer("Включён облачный пароль. Пришли его: /ub_2fa пароль (сообщение удалю).")
+    except Exception as e:
+        return await m.answer(f"Код не принят: {e}")
+    await ub_finish(m)
+
+
+@dp.message(Command("ub_2fa"), admin)
+async def ub_2fa(m: Message, command: CommandObject):
+    with contextlib.suppress(Exception):
+        await m.delete()
+    c = UB["client"]
+    if not c:
+        return await m.answer("Сначала /ub_login +номер")
+    try:
+        await c.sign_in(password=(command.args or "").strip())
+    except Exception as e:
+        return await m.answer(f"Пароль не принят: {e}")
+    await ub_finish(m)
+
+
+@dp.message(Command("ub_status"), admin)
+async def ub_status(m: Message):
+    if not ub_ready():
+        return await m.answer("Аккаунт не подключён: подарки уходят от бота. Подключить: /ub_login +номер")
+    bal = "?"
+    with contextlib.suppress(Exception):
+        st = await UB["client"](functions.payments.GetStarsStatusRequest(peer=tl_types.InputPeerSelf()))
+        bal = getattr(st.balance, "amount", st.balance)
+    me = await UB["client"].get_me()
+    by = q("SELECT via, COUNT(*) FROM withdrawals WHERE status='sent' GROUP BY via").fetchall()
+    await m.answer(f"✅ Аккаунт подключён: {getattr(me, 'first_name', '')}\n⭐ Звёзд на аккаунте: {bal}\n"
+                   "Выплачено подарков: " + (", ".join(f"{r[0] or 'bot'}: {r[1]}" for r in by) or "пока нет"))
+
+
+@dp.message(Command("ub_logout"), admin)
+async def ub_logout(m: Message):
+    if UB["client"]:
+        with contextlib.suppress(Exception):
+            await UB["client"].disconnect()
+    UB.update(client=None, ok=False)
+    q("DELETE FROM meta WHERE k='ub_session'")
+    await m.answer("Аккаунт отключён, подарки снова уходят от бота.")
+
+
 # ======================= АДМИНКА =======================
-admin = F.from_user.id.in_(ADMINS)
 PAGE = 8
 
 
@@ -1476,6 +1676,7 @@ def panel_kb():
         btns[:3], btns[3:],
         [Btn(text=("✅ " if freq == 0 else "") + "Выключить рассылку", callback_data="adm:bf:0")],
         [Btn(text="✏️ Изменить текст", callback_data="adm:bt"), Btn(text="✉️ Своё сообщение всем", callback_data="adm:bm")],
+        [Btn(text="⚙️ Награды и настройки", callback_data="adm:s")],
         [Btn(text="📈 Прибыль", callback_data="adm:eco")],
         [Btn(text="👥 Пользователи", callback_data="adm:u:0"), Btn(text="📄 CSV", callback_data="adm:x")]])
 
@@ -1550,6 +1751,7 @@ async def status_cmd(m: Message, bot: Bot):
         f"🩺 Состояние\n{ok(MG_KEY)} MGram ключ · {ok(mg_secret and PUBLIC_URL)} MGram webhook (отписки), нужен /mgram_webhook\n"
         f"{ok(DB_KEY)} DarkBoost ключ · {ok(DB_SECRET and PUBLIC_URL)} DarkBoost webhook (включи его в @boosts_app)\n"
         f"{ok(CHANNEL)} Обязательный канал · {ok(PAYOUT_CHANNEL)} Канал выплат\n"
+        f"{ok(ub_ready())} Аккаунт для подарков (/ub_status) · MGram: {MG_ERR or 'без ошибок'}\n"
         f"Звёзды бота: {stars if stars is not None else '?'} ⭐ · долг пользователям: {fmt(q('SELECT COALESCE(SUM(balance),0) FROM users').fetchone()[0])}\n"
         f"Под наблюдением (отписки): {mon} заданий за {MONITOR_H} ч\n"
         f"Удержание: {HOLD_TXT} · вывод: {when_txt()}")
@@ -1763,6 +1965,7 @@ async def nft_cmd(m: Message, command: CommandObject, bot: Bot):
             return await m.answer("Сначала подтверди цену (заявка должна быть оплачена).")
         q("UPDATE nft SET status='done', updated=? WHERE id=?", now, nid)
         await notify(bot, uid, f"💎 Твой NFT по заявке #{nid} отправлен! Проверь профиль.")
+        await post_payout(bot, f"✅ Выплата NFT №{nid}\n👤 {mask_name(get_user(uid))}\n💎 NFT")
         return await m.answer("Готово, юзер уведомлён.")
     if act == "no":
         if n["status"] not in ("new", "paid"):
@@ -1791,9 +1994,22 @@ async def nft_cmd(m: Message, command: CommandObject, bot: Bot):
             q("UPDATE nft SET status='paid', price=?, updated=? WHERE id=?", price, now, nid)
     if not ok:
         return await m.answer(f"У юзера не хватает звёзд (баланс {fmt(get_user(uid)['balance'])}).")
+    auto = ""
+    if ub_ready():
+        u = get_user(uid)
+        try:
+            paid = await ub_buy_nft(n["link"].rstrip("/").rsplit("/", 1)[-1], uid, u["username"], price / STAR)
+            q("UPDATE nft SET status='done', updated=? WHERE id=?", int(time.time()), nid)
+            await notify(bot, uid, f"💎 Твой NFT по заявке №{nid} отправлен! Проверь профиль.")
+            await post_payout(bot, f"✅ Выплата NFT №{nid}\n👤 {mask_name(u)}\n💎 NFT")
+            return await m.answer(f"Куплено с твоего аккаунта за {paid} ⭐ и отправлено автоматически.")
+        except UbNoPeer:
+            auto = "\nАккаунт не нашёл пользователя (нет @username): купи и отправь вручную."
+        except Exception as e:
+            auto = f"\nАвтопокупка не удалась ({str(e)[:150]}): купи вручную."
     await notify(bot, uid, f"💎 Заявка на NFT #{nid} подтверждена. Списано {fmt(price)}.\n"
                            f"NFT отправим {NFT_TIME}, мы напишем, когда он будет у тебя.")
-    await m.answer(f"Списано {fmt(price)}. Купи NFT и отправь юзеру, потом /nft {nid} done")
+    await m.answer(f"Списано {fmt(price)}.{auto} Купи NFT и отправь юзеру, потом /nft {nid} done")
 
 
 @dp.message(Command("give"), admin)
@@ -1880,6 +2096,24 @@ async def stats(m: Message, bot: Bot):
     await m.answer(panel_text() + f"\n\n⭐ На балансе бота: {stars}")
 
 
+@dp.message(Command("mgram_test"), admin)
+async def mg_test(m: Message):
+    """Проверка подключения MGram: показывает, что реально отвечает сервис."""
+    if not MG_KEY:
+        return await m.answer("❌ MGRAM_API_KEY не задан на хостинге.")
+    data = await mg_call("/tasks", tg_payload(m.from_user))
+    if data is None:
+        return await m.answer(f"❌ MGram не ответил или отказал.\nОшибка: {MG_ERR or 'нет данных'}\n"
+                              "Проверь ключ (@mgram → API access) и статус бота «Активен».")
+    tasks = data.get("tasks") or []
+    text = f"✅ MGram отвечает. skip={data.get('skip')} · status={data.get('status')} · заданий: {len(tasks)}"
+    for t in tasks[:3]:
+        text += f"\n• {t.get('type')} · {t.get('title') or t.get('button_text')} · {t.get('link')}"
+    if data.get("skip"):
+        text += "\n\nskip=true: заданий для тебя сейчас нет (все выполнены, нет рекламодателей или тест уже проходил)."
+    await m.answer(text)
+
+
 @dp.message(Command("mgram_webhook"), admin)
 async def mg_webhook_cmd(m: Message):
     if not (MG_KEY and PUBLIC_URL):
@@ -1931,6 +2165,9 @@ async def main():
     global BOT_REF
     logging.basicConfig(level=logging.INFO)
     bot = BOT_REF = Bot(TOKEN)
+    if release_holds():
+        logging.info("удержания сняты, звёзды переведены на баланс")
+    await ub_start()
     jobs = [asyncio.create_task(checker(bot)), asyncio.create_task(scheduler(bot))]
     if DB_SECRET or MG_KEY:
         app = web.Application()
