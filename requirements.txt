@@ -1,2 +1,1 @@
 aiogram>=3.21,<4
-telethon>=1.40

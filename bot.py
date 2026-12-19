@@ -25,21 +25,19 @@ CHANNEL = os.getenv("REQUIRED_CHANNEL", "")    # например @KotFreeStars 
 CHANNEL_URL = os.getenv("CHANNEL_URL") or (f"https://t.me/{CHANNEL.lstrip('@')}" if CHANNEL.startswith("@") else "")
 SUPPORT = os.getenv("SUPPORT_USERNAME", "Zabivaka68")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "KotFreeStarsBot")
-WITHDRAW_HOURS = int(os.getenv("WITHDRAW_DELAY_HOURS", "0"))   # 0 = подарок уходит сразу
+WITHDRAW_HOURS = 24                                              # подарок отправляется вручную, срок для текстов
 HOLD_DAYS = 0                                                   # удержания нет: звёзды сразу на баланс
 PAYOUT_CHANNEL = os.getenv("PAYOUT_CHANNEL", "")                # канал выплат, например @KotPayouts (бот админ канала)
 PAYOUT_URL = os.getenv("PAYOUT_URL") or (f"https://t.me/{PAYOUT_CHANNEL.lstrip('@')}" if PAYOUT_CHANNEL.startswith("@") else "")
-PROJECTS = [("🧽 Squidward Gift", os.getenv("PROJECT_SQUIDWARD", "SquidwardGift_bot")),
-            ("🦌 DeerStars", os.getenv("PROJECT_DEER", "")), ("⛏ Майнер", os.getenv("PROJECT_MINER", ""))]
 
 # Все суммы в сотых долях звезды: 28 = 0.28 ⭐. Значения ниже можно менять прямо в боте: /xpanel
 STAR = 100
-REWARD = 28                  # за задание
+REWARD = 30                  # за задание (0.3 ⭐)
 PENALTY = 20                 # штраф сверху при отписке (вместе с наградой)
 ONBOARD = 3                  # стартовые задания без награды
 REF_PCT = 5                  # % от заработка друга
-REF_BONUS = 1 * STAR         # бонус за друга
-REF_NEED = 5                 # заданий друга для бонуса
+REF_BONUS = 6 * STAR         # бонус за друга
+REF_NEED = 10                # заданий друга для бонуса
 BONUS_NEED = 13              # заданий для Дара кошки
 BONUS_STARS = 50             # размер Дара кошки (0.5 ⭐)
 BONUS_WINDOW = 12 * 3600     # сколько можно забрать
@@ -76,13 +74,14 @@ CREATE TABLE IF NOT EXISTS links(session_id INTEGER PRIMARY KEY, user_id INTEGER
 CREATE TABLE IF NOT EXISTS screens(user_id INTEGER PRIMARY KEY, msg_id INTEGER);
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER, delta INTEGER, reason TEXT, ts INTEGER, bal INTEGER);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, user_id INTEGER, rating INTEGER, text TEXT DEFAULT '', status TEXT, created INTEGER, moderated INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS nft(id INTEGER PRIMARY KEY, user_id INTEGER, link TEXT, status TEXT, price INTEGER DEFAULT 0, created INTEGER, updated INTEGER);
 """)
 USER_COLS = [
     ("verified", "INTEGER DEFAULT 0"), ("guide_ver", "INTEGER DEFAULT 0"), ("name", "TEXT DEFAULT ''"),
     ("username", "TEXT DEFAULT ''"), ("code", "TEXT"), ("created", "INTEGER DEFAULT 0"),
     ("onboard_total", f"INTEGER DEFAULT {ONBOARD}"), ("onboard_done", "INTEGER DEFAULT 0"),
-    ("onboard_to", "INTEGER DEFAULT 0"), ("ref_bonus_amt", f"INTEGER DEFAULT {REF_BONUS}"),
+    ("onboard_to", "INTEGER DEFAULT 0"), ("ref_custom", "INTEGER DEFAULT 0"), ("ref_bonus_amt", f"INTEGER DEFAULT {REF_BONUS}"),
     ("ref_need", f"INTEGER DEFAULT {REF_NEED}"), ("ref_bonus_paid", "INTEGER DEFAULT 0"),
     ("ref_earned", "INTEGER DEFAULT 0"), ("is_partner", "INTEGER DEFAULT 0"), ("p_bonus", "INTEGER DEFAULT 0"),
     ("p_onboard", "INTEGER DEFAULT 0"), ("p_to", "TEXT DEFAULT 'partner'"), ("bonus_count", "INTEGER DEFAULT 0"),
@@ -110,6 +109,7 @@ CREATE INDEX IF NOT EXISTS i_users_validts ON users(ref_valid_ts);
 CREATE INDEX IF NOT EXISTS i_ledger_user ON ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS i_wd_status ON withdrawals(status, due);
 CREATE INDEX IF NOT EXISTS i_nft_status ON nft(status);
+CREATE INDEX IF NOT EXISTS i_rv_status ON reviews(status, id);
 """)
 
 
@@ -120,7 +120,7 @@ def gen_code():
             return c
 
 
-def migrate():
+def _migrate_v2():
     """Со старой версии (суммы в десятых долях, старые claims) на новую (сотые)."""
     if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
         return
@@ -137,6 +137,17 @@ def migrate():
             db.execute("INSERT OR IGNORE INTO cl(user_id,tkey,status,due) VALUES(?,?,?,?)", (r["user_id"], tk, st, r["due"]))
     db.execute("PRAGMA user_version=2")
     db.execute("COMMIT")
+
+
+
+def migrate():
+    _migrate_v2()
+    if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        db.execute("BEGIN")
+        db.execute("UPDATE users SET ref_custom=1 WHERE ref IN (SELECT id FROM users WHERE is_partner=1)")
+        db.execute("UPDATE users SET ref_bonus_amt=0, ref_need=0 WHERE ref_custom=0")   # 0 = брать текущие настройки
+        db.execute("PRAGMA user_version=3")
+        db.execute("COMMIT")
 
 
 migrate()
@@ -174,8 +185,8 @@ SETTINGS = {   # ключ: (переменная, тип, подпись, эмо
     "ref_bonus": ("REF_BONUS", "stars", "Бонус за друга", "🤝"),
     "ref_need": ("REF_NEED", "int", "Заданий друга для бонуса", "🎯"),
     "ref_pct": ("REF_PCT", "int", "% от заработка друга", "💸"),
-    "bonus_stars": ("BONUS_STARS", "stars", "Награда Дара кошки", "🍔"),
-    "bonus_need": ("BONUS_NEED", "int", "Заданий для Дара кошки", "🧽"),
+    "bonus_stars": ("BONUS_STARS", "stars", "Награда Дара кошки", "🐟"),
+    "bonus_need": ("BONUS_NEED", "int", "Заданий для Дара кошки", "🐾"),
     "wd_tasks": ("WD_TASKS", "int", "Заданий за неделю для вывода", "🎁"),
     "nft_min": ("NFT_MIN", "stars", "NFT-вывод от (баланс)", "💎"),
     "monitor_h": ("MONITOR_H", "int", "Часов следить за отпиской", "👁"),
@@ -269,16 +280,17 @@ def register(uid, first_name, username, arg=None):
             ref = r["id"] if r else None
     if ref == uid:
         ref = None
-    total, to, bonus, need = ONBOARD, 0, REF_BONUS, REF_NEED
+    total, to, bonus, custom = ONBOARD, 0, 0, 0       # 0 = брать бонус и порог из текущих настроек (/xpanel)
     if ref:
         p = get_user(ref)
         if p["is_partner"]:
             total = p["p_onboard"] or ONBOARD
-            bonus = p["p_bonus"] or REF_BONUS
+            bonus = p["p_bonus"] or 0
             to = ref if p["p_to"] == "partner" else 0
-    q("""INSERT INTO users(id,name,username,ref,code,onboard_total,onboard_to,ref_bonus_amt,ref_need,created)
-         VALUES(?,?,?,?,?,?,?,?,?,?)""", uid, first_name or "", username or "", ref, gen_code(), total, to, bonus, need,
-      int(time.time()))
+            custom = 1
+    q("""INSERT INTO users(id,name,username,ref,code,onboard_total,onboard_to,ref_bonus_amt,ref_need,ref_custom,created)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?)""", uid, first_name or "", username or "", ref, gen_code(), total, to, bonus, 0,
+      custom, int(time.time()))
     return get_user(uid)
 
 
@@ -292,10 +304,10 @@ def hold_count(uid):
 
 
 # ======================= ИНТЕРФЕЙС =======================
-BTN_EARN, BTN_WALLET, BTN_BONUS = "⭐ Заработать звёзды", "👤 Профиль", "🍔 Дар кошки"
+BTN_EARN, BTN_WALLET, BTN_BONUS = "⭐ Заработать звёзды", "👤 Профиль", "🐱 Дар кошки"
 BTN_FRIENDS, BTN_GIFT, BTN_GUIDE = "🤝 Друзья", "🎁 Вывод подарком", "📖 Инструкция"
 BTN_SUPPORT, BTN_ADMIN = "🛟 Поддержка", "🛠 Админка"
-BTN_TOP, BTN_PROJECTS = "🏆 Топ", "🚀 Наши проекты"
+BTN_TOP, BTN_REVIEWS = "🏆 Топ", "💬 Отзывы"
 
 
 def menu_kb(uid):
@@ -303,9 +315,8 @@ def menu_kb(uid):
     rows = [[K(text=BTN_EARN)],
             [K(text=BTN_WALLET), K(text=BTN_BONUS)],
             [K(text=BTN_FRIENDS), K(text=BTN_TOP)],
-            [K(text=BTN_GIFT)],
-            [K(text=BTN_GUIDE), K(text=BTN_SUPPORT)],
-            [K(text=BTN_PROJECTS)]]
+            [K(text=BTN_GIFT), K(text=BTN_REVIEWS)],
+            [K(text=BTN_GUIDE), K(text=BTN_SUPPORT)]]
     if uid in ADMINS:
         rows.append([K(text=BTN_ADMIN)])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
@@ -314,7 +325,7 @@ def menu_kb(uid):
 def welcome():
     return (f"{HEAD}\n{LINE}\n"
             f"⭐ Подписывайся на каналы и запускай ботов: +{fmt(REWARD)} за задание, {HOLD_TXT} на баланс.\n"
-            f"🍔 Дар кошки: {fmt(BONUS_STARS)} за {BONUS_NEED} заданий.\n"
+            f"🐱 Дар кошки: {fmt(BONUS_STARS)} за {BONUS_NEED} заданий.\n"
             f"🤝 {fmt(REF_BONUS)} за друга + {REF_PCT}% от его заработка.\n"
             f"🎁 Вывод подарками Telegram: выполни {WD_TASKS} задания за неделю, и можно выводить.\n\n"
             f"Выбирай действие в меню внизу 👇")
@@ -474,6 +485,8 @@ class Guard(BaseMiddleware):
             return await handler(event, data)
         if u.id in ADMINS and isinstance(event, Message) and (event.text or "").startswith("/"):
             return await handler(event, data)
+        if isinstance(event, Message) and (event.text or "").strip().lower().startswith("/myid"):
+            return await handler(event, data)
         st = await stage(data["bot"], u.id)
         if st == "ok":
             return await handler(event, data)
@@ -493,6 +506,12 @@ dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
 dp.message.outer_middleware(Guard())
 dp.callback_query.outer_middleware(Guard())
+
+
+@dp.message(Command("myid"))
+async def myid(m: Message):
+    """Чтобы понять, почему нет админки: сравни ID с ADMIN_ID на хостинге."""
+    await m.answer(f"Твой Telegram ID: {m.from_user.id}\nАдмин-доступ: {'да' if m.from_user.id in ADMINS else 'нет'}")
 
 
 @dp.message(CommandStart())
@@ -735,7 +754,14 @@ async def send_task(t, avoid=None):
     if not o:
         kb = Kb(inline_keyboard=[[Btn(text="🔄 Обновить", callback_data="tasks")]])
         extra = f"🚀 Стартовые задания: {u['onboard_done']}/{u['onboard_total']}\n\n" if onb else ""
-        await show(t, head + extra + "😿 Заданий пока нет, загляни чуть позже.", kb)
+        diag = ""
+        if uid in ADMINS:
+            own = q("SELECT COUNT(*) FROM tasks WHERE active=1").fetchone()[0]
+            diag = (f"\n\n🔧 Только для админа:\nMGram: {'ключ задан' if MG_KEY else 'КЛЮЧ НЕ ЗАДАН'}"
+                    + (f", ошибка: {MG_ERR}" if MG_ERR else "")
+                    + f"\nDarkBoost: {'ключ задан' if DB_KEY else 'не подключён'}\nСвои задания: {own}"
+                    "\nПроверка MGram: /mgram_test · своё задание: /addtask @канал https://t.me/канал 100")
+        await show(t, head + extra + "😿 Заданий пока нет, загляни чуть позже." + diag, kb)
         return None
     if onb:
         prize = (f"🚀 Стартовое задание {u['onboard_done'] + 1} из {u['onboard_total']}\n"
@@ -804,7 +830,7 @@ async def complete_task(c: CallbackQuery, tkey):
         return await send_task(c)
     onb, finished, unlocked = r
     if unlocked:
-        await c.answer(f"🍔 Дар кошки открыт! Забери {fmt(BONUS_STARS)} в разделе «{BTN_BONUS}» в течение 12 часов.",
+        await c.answer(f"🐱 Дар кошки открыт! Забери {fmt(BONUS_STARS)} в разделе «{BTN_BONUS}» в течение 12 часов.",
                        show_alert=True)
     elif onb:
         await c.answer("Стартовое задание выполнено ✅")
@@ -820,14 +846,21 @@ async def complete_task(c: CallbackQuery, tkey):
 @dp.callback_query(F.data.startswith("tk:"))
 async def tk(c: CallbackQuery):
     """c: «Подтвердить», s: «Пропустить», n: старая кнопка «Следующее задание» (в старых сообщениях)."""
-    _, act, tkey = c.data.split(":", 2)
+    parts = c.data.split(":", 2)
+    if len(parts) != 3:
+        return await c.answer()
+    _, act, tkey = parts
     uid, prov = c.from_user.id, tkey.split(":")[0]
     if claimed(uid, tkey):          # старое сообщение или двойное нажатие
         await c.answer()
         return await send_task(c)
     if act == "s":
         return await do_skip(c, tkey)
-    res = await CHECKERS[prov](c.from_user, c.bot, tkey) if prov in CHECKERS else False
+    try:
+        res = await CHECKERS[prov](c.from_user, c.bot, tkey) if prov in CHECKERS else False
+    except (ValueError, IndexError):
+        await c.answer("Задание устарело")
+        return await send_task(c)
     if res is None:
         return await c.answer("Сервис не отвечает, попробуй чуть позже", show_alert=True)
     if not res:
@@ -885,9 +918,10 @@ def credit(uid, tkey):
             if com:
                 add_balance(u["ref"], com, f"{REF_PCT}% от заработка друга {uid}")
                 q("UPDATE users SET ref_earned=ref_earned+? WHERE id=?", com, u["ref"])
-            if not u["ref_bonus_paid"] and u["done"] + 1 >= u["ref_need"]:
-                add_balance(u["ref"], u["ref_bonus_amt"], f"бонус за друга {uid}")
-                q("UPDATE users SET ref_earned=ref_earned+? WHERE id=?", u["ref_bonus_amt"], u["ref"])
+            bonus_amt, need = u["ref_bonus_amt"] or REF_BONUS, u["ref_need"] or REF_NEED
+            if not u["ref_bonus_paid"] and u["done"] + 1 >= need:
+                add_balance(u["ref"], bonus_amt, f"бонус за друга {uid}")
+                q("UPDATE users SET ref_earned=ref_earned+? WHERE id=?", bonus_amt, u["ref"])
                 q("UPDATE users SET ref_bonus_paid=1, ref_valid_ts=? WHERE id=?", int(time.time()), uid)
 
 
@@ -961,10 +995,12 @@ async def checker(bot):
         try:
             release_holds()
             await monitor(bot)
-            await process_withdrawals(bot)
         except Exception:
             logging.exception("checker")
         await asyncio.sleep(60)
+
+
+admin = F.from_user.id.in_(ADMINS)   # фильтр: команды и кнопки только для твоего ID
 
 
 # ======================= МЕНЮ =======================
@@ -994,7 +1030,7 @@ async def wallet(m: Message):
     lines += ["", "📊 Статистика:", f"• Всего заработано: {fmt(earned)}", f"• Заданий выполнено: {tasks}",
               f"• Всего выведено: {fmt(out)}", "",
               f"🎁 Вывод: {min(wk, WD_TASKS)}/{WD_TASKS} заданий за неделю" + (" ✅" if wk >= WD_TASKS else ""),
-              f"🍔 До Дара кошки: ещё {max(BONUS_NEED - u['bonus_count'], 0)} зад."]
+              f"🐱 До Дара кошки: ещё {max(BONUS_NEED - u['bonus_count'], 0)} зад."]
     for w in q("SELECT stars, due, gift_id FROM withdrawals WHERE user_id=? AND status='pending' ORDER BY due",
                u["id"]).fetchall():
         lines.append(f"🎁 В очереди на вывод: {wd_label(w)} (через {dur(w['due'] - time.time())})")
@@ -1009,16 +1045,16 @@ async def bonus(m: Message):
     uid = m.from_user.id
     bonus_refresh(uid)
     u, now = get_user(uid), time.time()
-    head = f"{HEAD}\n{LINE}\n🧽 Дар кошки · Бикини-Боттом\n\n"
+    head = f"{HEAD}\n{LINE}\n🐱 Дар кошки\n\n"
     if u["bonus_ready"]:
         left = u["bonus_ready"] + BONUS_WINDOW - now
-        kb = Kb(inline_keyboard=[[Btn(text=f"🍔 Забрать {fmt(BONUS_STARS)}", callback_data="bonus:claim")]])
-        return await show(m, head + f"🍔 Крабсбургер готов! Забирай {fmt(BONUS_STARS)} в течение {dur(left)}, "
-                                    "пока Сквидвард не съел.", kb)
+        kb = Kb(inline_keyboard=[[Btn(text=f"🐟 Забрать {fmt(BONUS_STARS)}", callback_data="bonus:claim")]])
+        return await show(m, head + f"🐟 Кошка принесла тебе {fmt(BONUS_STARS)}! Забери в течение {dur(left)}, "
+                                    "пока она не убежала.", kb)
     cd = ""
     if u["bonus_next"] > now:
-        cd = f"\n🫧 Гэри отдыхает: следующий дар через {dur(u['bonus_next'] - now)}."
-    await show(m, head + f"Выполни {BONUS_NEED} заданий, и кошка Гэри принесёт тебе {fmt(BONUS_STARS)} 🐌\n\n"
+        cd = f"\n🐾 Кошка отдыхает: следующий дар через {dur(u['bonus_next'] - now)}."
+    await show(m, head + f"Выполни {BONUS_NEED} заданий, и кошка принесёт тебе {fmt(BONUS_STARS)} 🐟\n\n"
                          f"Прогресс: {min(u['bonus_count'], BONUS_NEED)}/{BONUS_NEED}{cd}\n\n"
                          "Дар можно получить раз в сутки и забрать за 12 часов.")
 
@@ -1035,9 +1071,9 @@ async def bonus_claim(c: CallbackQuery):
             add_balance(uid, BONUS_STARS, "Дар кошки")
             ok = True
     if not ok:
-        await show(c, f"{HEAD}\n{LINE}\n🫧 Дар кошки уже забран или сгорел.")
+        await show(c, f"{HEAD}\n{LINE}\n🐾 Дар кошки уже забран или сгорел.")
         return await c.answer()
-    await show(c, f"{HEAD}\n{LINE}\n🧽 Дар кошки получен: +{fmt(BONUS_STARS)} на баланс!")
+    await show(c, f"{HEAD}\n{LINE}\n🐟 Дар кошки получен: +{fmt(BONUS_STARS)} на баланс!")
     await c.answer("Дар получен ✅")
 
 
@@ -1058,15 +1094,16 @@ def mask_name(u):
 
 def friend_line(r):
     hold = hold_count(r["id"])
-    total = r["onboard_total"] + r["ref_need"]
+    need = r["ref_need"] or REF_NEED
+    total = r["onboard_total"] + need
     tasks = r["done"] + hold
-    got = min(r["onboard_done"], r["onboard_total"]) + min(tasks, r["ref_need"])
+    got = min(r["onboard_done"], r["onboard_total"]) + min(tasks, need)
     if r["onboard_done"] < r["onboard_total"]:
         stage_ = f"стартовое {r['onboard_done']}/{r['onboard_total']}"
-    elif tasks >= r["ref_need"]:
+    elif tasks >= need:
         stage_ = f"✅ прошёл, заданий: {tasks}"
     else:
-        stage_ = f"задание {tasks}/{r['ref_need']}"
+        stage_ = f"задание {tasks}/{need}"
     return f"• {nick(r)}: {stage_} · {int(got * 100 / total)}%"
 
 
@@ -1099,15 +1136,6 @@ async def guide(m: Message):
 async def support(m: Message):
     await show(m, f"{HEAD}\n{LINE}\n🛟 Поддержка\n\nЕсли что-то не работает или не пришли звёзды, пиши: @{SUPPORT}",
                Kb(inline_keyboard=[[Btn(text="🛟 Написать в поддержку", url=f"https://t.me/{SUPPORT}")]]))
-
-
-@dp.message(F.text == BTN_PROJECTS)
-async def projects(m: Message):
-    items = [(t, u) for t, u in PROJECTS if u]
-    rows = [[Btn(text=t, url=f"https://t.me/{u.lstrip('@')}")] for t, u in items]
-    text = (f"{HEAD}\n{LINE}\n🚀 Наши проекты\n\nЗаходи в другие наши боты и зарабатывай звёзды там тоже:" if items
-            else f"{HEAD}\n{LINE}\n🚀 Наши проекты\n\nСкоро здесь появятся наши боты.")
-    await show(m, text, Kb(inline_keyboard=rows) if rows else None)
 
 
 # ---- время по Москве, топы ----
@@ -1158,7 +1186,7 @@ def chan_line():
 
 
 def when_txt():
-    return "сразу" if WITHDRAW_HOURS == 0 else f"через {WITHDRAW_HOURS} ч"
+    return f"вручную, обычно в течение {WITHDRAW_HOURS} ч"
 
 
 async def gift_list(bot, uid):
@@ -1287,15 +1315,10 @@ async def buy(c: CallbackQuery, bot: Bot):
               uid, -cost, f"заявка №{wid} на вывод: {label}", now, uid)
     if wid is None:
         return await c.answer("Не хватает звёзд", show_alert=True)
-    head = f"{HEAD}\n{LINE}\n🎁 Заявка №{wid}: {label}\n"
-    if WITHDRAW_HOURS == 0:
-        await c.answer(f"Заявка №{wid}, отправляю…")
-        st = await pay_withdrawal(bot, wid, notify_ok=False)
-        text = {"sent": head + "✅ Отправлено! Проверь профиль.",
-                "failed": head + "Не получилось отправить, звёзды вернул на баланс. Попробуй чуть позже.",
-                "check": head + "Заявка на проверке у админа."}.get(st, head + "Заявка в обработке.")
-        return await show(c, text)
-    await show(c, head + f"Придёт в течение {WITHDRAW_HOURS} ч. Звёзды уже зарезервированы.")
+    await announce_request(bot, wid)
+    await show(c, f"{HEAD}\n{LINE}\n🎁 Заявка №{wid}: {label}\n"
+                  f"Принята. Подарок отправит администратор вручную, обычно в течение {WITHDRAW_HOURS} ч. "
+                  "Когда отправим, напишем сообщением." + chan_line())
     await c.answer(f"Заявка №{wid} принята ✅")
 
 
@@ -1310,63 +1333,54 @@ async def post_payout(bot, text):
         await notify(bot, PAYOUT_CHANNEL, text)
 
 
-async def fail_withdrawal(bot, w, reason):
-    wid, uid = w["id"], w["user_id"]
-    with tx():
-        q("UPDATE withdrawals SET status='failed' WHERE id=?", wid)
-        add_balance(uid, w["stars"] * STAR, f"возврат: вывод №{wid} не прошёл")
-    await notify(bot, uid, f"Заявка №{wid}: не получилось отправить ({wd_label(w)}), звёзды вернул на баланс. "
-                           "Попробуй вывести ещё раз.")
-    await notify(bot, ADMIN, f"Вывод №{wid} не прошёл: {reason}")
-    return "failed"
+def who_is(u):
+    return f"@{u['username']}" if u["username"] else f"без ника, id {u['id']}"
 
 
-async def pay_withdrawal(bot, wid, notify_ok=True):
-    """Отправляет подарок по заявке: с твоего аккаунта, если он подключён, иначе от бота.
-    Возвращает sent | failed | check | None."""
-    if not q("UPDATE withdrawals SET status='sending' WHERE id=? AND status='pending'", wid).rowcount:
-        return None
+async def announce_request(bot, wid):
+    """Заявка на вывод: тебе с кнопками и в канал выплат с юзернеймом."""
     w = q("SELECT * FROM withdrawals WHERE id=?", wid).fetchone()
-    uid, via = w["user_id"], "bot"
-    try:
-        if w["gift_id"].startswith("prem:"):
-            await bot.gift_premium_subscription(user_id=uid, month_count=int(w["gift_id"].split(":")[1]),
-                                                star_count=w["stars"])
-        else:
-            sent = False
-            if ub_ready():
-                try:
-                    await ub_send_gift(uid, get_user(uid)["username"], w["gift_id"])
-                    sent, via = True, "account"
-                except UbNoPeer:
-                    logging.info("аккаунт не видит пользователя %s (нет @username): отправляю от бота", uid)
-                except UbBalance:
-                    return await fail_withdrawal(bot, w, "на твоём аккаунте не хватает звёзд, пополни их в Telegram")
-                except Exception as e:
-                    logging.exception("userbot gift")
-                    return await fail_withdrawal(bot, w, f"аккаунт не смог отправить: {str(e)[:150]}")
-            if not sent:
-                await bot.send_gift(gift_id=w["gift_id"], user_id=uid)
-    except (TelegramBadRequest, TelegramForbiddenError) as e:
-        return await fail_withdrawal(bot, w, f"{e.message} (если BALANCE_TOO_LOW: пополни звёзды бота /topup)")
-    except Exception:
-        logging.exception("gift %s", wid)   # неизвестно, ушёл ли подарок: автоматически не возвращаем
-        q("UPDATE withdrawals SET status='check' WHERE id=?", wid)
-        await notify(bot, ADMIN, f"Проверь вывод №{wid}, юзер {uid}, {w['stars']} ⭐ (статус check)")
-        return "check"
-    q("UPDATE withdrawals SET status='sent', via=? WHERE id=?", via, wid)
-    if notify_ok:
+    u = get_user(w["user_id"])
+    text = f"🆕 Заявка на вывод №{wid}\n👤 {who_is(u)} ({u['name'] or '—'})\n🎁 {wd_label(w)}"
+    prof = f"https://t.me/{u['username']}" if u["username"] else f"tg://user?id={u['id']}"
+    kb = Kb(inline_keyboard=[[Btn(text="✅ Отправил", callback_data=f"wdok:{wid}"), Btn(text="❌ Отклонить", callback_data=f"wdno:{wid}")],
+                             [Btn(text="👤 Профиль", url=prof)]])
+    for adm in ADMINS:
+        with contextlib.suppress(TelegramAPIError):
+            await bot.send_message(adm, text + f"\n💰 Остаток: {fmt(u['balance'])}", reply_markup=kb)
+    await post_payout(bot, text + "\n⏳ Ожидает отправки")
+
+
+async def finish_withdrawal(bot, wid, ok):
+    """ok=True: подарок отправлен. ok=False: заявка отклонена, звёзды возвращаются."""
+    w = q("SELECT * FROM withdrawals WHERE id=? AND status='pending'", wid).fetchone()
+    if not w:
+        return None
+    uid = w["user_id"]
+    u = get_user(uid)
+    if ok:
+        q("UPDATE withdrawals SET status='sent', via='manual' WHERE id=?", wid)
         await notify(bot, uid, f"🎁 Заявка №{wid}: {wd_label(w)} отправлен! Проверь профиль.")
-    await post_payout(bot, f"✅ Выплата №{wid}\n👤 {mask_name(get_user(uid))}\n🎁 {wd_label(w)}")
-    return "sent"
+        await post_payout(bot, f"✅ Выплата №{wid} выполнена\n👤 {who_is(u)}\n🎁 {wd_label(w)}")
+        return "sent"
+    with tx():
+        q("UPDATE withdrawals SET status='cancelled' WHERE id=?", wid)
+        add_balance(uid, w["stars"] * STAR, f"возврат: заявка №{wid} отклонена")
+    await notify(bot, uid, f"Заявка №{wid} отклонена, звёзды вернул на баланс. Вопросы: @{SUPPORT}")
+    await post_payout(bot, f"❌ Заявка №{wid} отклонена")
+    return "cancelled"
 
 
-async def process_withdrawals(bot):
-    for w in q("SELECT id FROM withdrawals WHERE status='pending' AND due<=?", int(time.time())).fetchall():
-        try:
-            await pay_withdrawal(bot, w["id"])
-        except Exception:
-            logging.exception("withdrawal %s", w["id"])
+@dp.callback_query(F.data.regexp(r"^wd(ok|no):\d+$"), admin)
+async def wd_admin(c: CallbackQuery, bot: Bot):
+    ok = c.data.startswith("wdok")
+    r = await finish_withdrawal(bot, int(c.data.split(":")[1]), ok)
+    if r is None:
+        return await c.answer("Уже обработана", show_alert=True)
+    label = "✅ Отправлено" if ok else "❌ Отклонена, звёзды возвращены"
+    with contextlib.suppress(TelegramAPIError):
+        await c.message.edit_text(f"{c.message.text}\n\n{label}", reply_markup=None)
+    await c.answer(label)
 
 
 # ======================= РАССЫЛКА, ИТОГИ ДНЯ И НЕДЕЛИ =======================
@@ -1462,176 +1476,144 @@ async def scheduler(bot):
         await asyncio.sleep(30)
 
 
-admin = F.from_user.id.in_(ADMINS)   # фильтр: команды и кнопки только для твоего ID
 
 
-# ======================= ПОДАРКИ С ТВОЕГО АККАУНТА (Telethon) =======================
-try:
-    from telethon import TelegramClient, functions, errors as tl_errors, types as tl_types
-    from telethon.sessions import StringSession
-except ImportError:   # без Telethon бот работает, подарки уходят от самого бота
-    TelegramClient = StringSession = functions = tl_errors = tl_types = None
-
-API_ID = os.getenv("TG_API_ID", "")
-API_HASH = os.getenv("TG_API_HASH", "")
-UB = {"client": None, "phone": None, "hash": None, "ok": False}
+# ======================= ОТЗЫВЫ (с модерацией) =======================
+RV_PAGE = 4
+RV_COOLDOWN = 7 * 86400
+BAD_WORDS = ("хуй", "хуе", "хуя", "пизд", "блят", "бляд", "ебан", "ебат", "ебал", "сука", "суки", "мудак", "гандон",
+             "пидор", "пидар", "залуп", "fuck", "shit")
+LINK_RE = re.compile(r"(https?://|www\.|t\.me|@\w{3,}|\b[\w-]+\.(com|ru|org|me|net|io|xyz|su)\b)", re.I)
+LATEST = "id IN (SELECT MAX(id) FROM reviews WHERE status='approved' GROUP BY user_id)"
 
 
-class UbNoPeer(Exception):
-    """Аккаунт не может найти получателя (у него нет @username и он не писал аккаунту)."""
+def rv_check(text):
+    """Автомодерация: причина отказа или None. Дальше отзыв всё равно смотрит админ."""
+    t = (text or "").strip()
+    if not 5 <= len(t) <= 300:
+        return "Отзыв должен быть от 5 до 300 символов."
+    if LINK_RE.search(t):
+        return "В отзыве нельзя оставлять ссылки и @упоминания."
+    if any(w in t.lower() for w in BAD_WORDS):
+        return "В отзыве нельзя использовать нецензурные слова."
+    if re.search(r"(.)\1{7,}", t):
+        return "Слишком много повторяющихся символов."
+    return None
 
 
-class UbBalance(Exception):
-    """На аккаунте не хватает звёзд."""
+def rv_state(uid):
+    """Оценка, которую юзер уже выбрал и теперь пишет текст (живёт 15 минут)."""
+    v = get_meta(f"rv:{uid}")
+    if not v:
+        return None
+    rating, ts = v.split(":")
+    return int(rating) if time.time() - int(ts) < 900 else None
 
 
-def ub_configured():
-    return bool(TelegramClient and API_ID and API_HASH)
+def rv_screen(page):
+    cnt = q(f"SELECT COUNT(*), AVG(rating) FROM reviews WHERE status='approved' AND {LATEST}").fetchone()
+    head = f"{HEAD}\n{LINE}\n💬 Отзывы\n\n"
+    head += (f"⭐ Средняя оценка: {cnt[1]:.1f} из 5 · отзывов: {cnt[0]}\n\n" if cnt[0]
+             else "Отзывов пока нет. Будь первым!\n\n")
+    rows = q(f"""SELECT r.*, u.username, u.name FROM reviews r JOIN users u ON u.id=r.user_id
+                 WHERE r.status='approved' AND r.{LATEST} ORDER BY r.id DESC LIMIT ? OFFSET ?""",
+             RV_PAGE + 1, page * RV_PAGE).fetchall()
+    body = "\n\n".join(f"{'⭐' * r['rating']} · {mask_name(r)} · {time.strftime('%d.%m', time.gmtime(r['created'] + MSK))}"
+                        f"\n{r['text'] or '(без текста)'}" for r in rows[:RV_PAGE])
+    nav = ([Btn(text="⬅️", callback_data=f"rv:p:{page - 1}")] if page else []) + \
+          ([Btn(text="➡️", callback_data=f"rv:p:{page + 1}")] if len(rows) > RV_PAGE else [])
+    kb = Kb(inline_keyboard=[[Btn(text="✍️ Оставить отзыв", callback_data="rv:new")]] + ([nav] if nav else []))
+    return head + body, kb
 
 
-def ub_ready():
-    return bool(UB["client"] and UB["ok"])
+@dp.message(F.text == BTN_REVIEWS)
+async def reviews(m: Message):
+    text, kb = rv_screen(0)
+    await show(m, text, kb)
 
 
-async def ub_start():
-    """Подключаем сохранённую сессию аккаунта при запуске бота."""
-    sess = get_meta("ub_session")
-    if not (ub_configured() and sess):
-        return False
-    try:
-        c = TelegramClient(StringSession(sess), int(API_ID), API_HASH)
-        await c.connect()
-        UB["client"], UB["ok"] = c, await c.is_user_authorized()
-    except Exception:
-        logging.exception("userbot start")
-        return False
-    logging.info("аккаунт для подарков подключён: %s", UB["ok"])
-    return UB["ok"]
+def rv_admin_text(r):
+    u = get_user(r["user_id"])
+    return (f"💬 Отзыв #{r['id']} на модерации\n{'⭐' * r['rating']} от {nick(u)} (id {u['id']})\n\n{r['text']}")
 
 
-async def ub_peer(uid, username):
-    for key in ([username] if username else []) + [uid]:
-        try:
-            return await UB["client"].get_input_entity(key)
-        except Exception:
-            continue
-    raise UbNoPeer()
+def rv_admin_kb(rid):
+    return Kb(inline_keyboard=[[Btn(text="✅ Опубликовать", callback_data=f"rv:ok:{rid}"),
+                                Btn(text="❌ Отклонить", callback_data=f"rv:no:{rid}")]])
 
 
-async def ub_pay(invoice):
-    c = UB["client"]
-    try:
-        form = await c(functions.payments.GetPaymentFormRequest(invoice=invoice))
-        await c(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
-    except tl_errors.RPCError as e:
-        if "BALANCE_TOO_LOW" in str(e):
-            raise UbBalance(str(e))
-        raise
-    return form
+@dp.callback_query(F.data.regexp(r"^rv:(new|s|x|r:[1-5]|p:\d+)$"))
+async def rv_user(c: CallbackQuery):
+    uid, d, now = c.from_user.id, c.data[3:], int(time.time())
+    if d.startswith("p:"):
+        text, kb = rv_screen(int(d[2:]))
+        await show(c, text, kb)
+    elif d == "new":
+        last = q("SELECT MAX(created) FROM reviews WHERE user_id=?", uid).fetchone()[0] or 0
+        if now - last < RV_COOLDOWN:
+            return await c.answer(f"Отзыв можно оставить раз в 7 дней. Следующий через {dur(last + RV_COOLDOWN - now)}.",
+                                  show_alert=True)
+        kb = Kb(inline_keyboard=[[Btn(text=f"{i}⭐", callback_data=f"rv:r:{i}") for i in range(1, 6)],
+                                 [Btn(text="⬅️ Назад", callback_data="rv:p:0")]])
+        await show(c, f"{HEAD}\n{LINE}\n✍️ Поставь оценку от 1 до 5 звёзд", kb)
+    elif d.startswith("r:"):
+        n = int(d[2:])
+        set_meta(f"rv:{uid}", f"{n}:{now}")
+        kb = Kb(inline_keyboard=[[Btn(text="Без текста", callback_data="rv:s"), Btn(text="Отмена", callback_data="rv:x")]])
+        await show(c, f"{HEAD}\n{LINE}\nТвоя оценка: {'⭐' * n}\n\nНапиши отзыв одним сообщением (5-300 символов, без ссылок и @). "
+                      "Перед публикацией его проверит модератор.\nИли нажми «Без текста».", kb)
+    elif d == "s":
+        n = rv_state(uid)
+        if n is None:
+            return await c.answer("Время вышло, начни заново", show_alert=True)
+        q("DELETE FROM meta WHERE k=?", f"rv:{uid}")
+        q("INSERT INTO reviews(user_id,rating,text,status,created,moderated) VALUES(?,?,'','approved',?,?)", uid, n, now, now)
+        text, kb = rv_screen(0)
+        await show(c, "✅ Спасибо, оценка учтена!\n\n" + text, kb)
+    elif d == "x":
+        q("DELETE FROM meta WHERE k=?", f"rv:{uid}")
+        text, kb = rv_screen(0)
+        await show(c, text, kb)
+    await c.answer()
 
 
-async def ub_send_gift(uid, username, gift_id):
-    peer = await ub_peer(uid, username)
-    await ub_pay(tl_types.InputInvoiceStarGift(peer=peer, gift_id=int(gift_id), hide_name=False))
+async def rv_waiting(m: Message):
+    return rv_state(m.from_user.id) is not None and not (m.text or "").startswith("/")
 
 
-async def ub_buy_nft(slug, uid, username, max_stars):
-    """Покупает NFT с рынка и сразу дарит получателю. Цена не должна превышать подтверждённую."""
-    peer = await ub_peer(uid, username)
-    inv = tl_types.InputInvoiceStarGiftResale(slug=slug, to_id=peer)
-    c = UB["client"]
-    form = await c(functions.payments.GetPaymentFormRequest(invoice=inv))
-    price = sum(p.amount for p in form.invoice.prices)
-    if price > max_stars:
-        raise ValueError(f"цена на рынке {price} ⭐ выше подтверждённой {max_stars:g} ⭐")
-    await c(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=inv))
-    return price
+@dp.message(F.text, rv_waiting)
+async def rv_text(m: Message, bot: Bot):
+    uid = m.from_user.id
+    n = rv_state(uid)
+    why = rv_check(m.text)
+    if why:
+        return await show(m, f"{HEAD}\n{LINE}\n❌ {why}\nНапиши отзыв ещё раз одним сообщением.",
+                          Kb(inline_keyboard=[[Btn(text="Отмена", callback_data="rv:x")]]))
+    now = int(time.time())
+    rid = q("INSERT INTO reviews(user_id,rating,text,status,created) VALUES(?,?,?,'pending',?)",
+            uid, n, m.text.strip(), now).lastrowid
+    q("DELETE FROM meta WHERE k=?", f"rv:{uid}")
+    await show(m, f"{HEAD}\n{LINE}\n✅ Отзыв отправлен на модерацию. Он появится в разделе «{BTN_REVIEWS}» после проверки.")
+    r = q("SELECT * FROM reviews WHERE id=?", rid).fetchone()
+    for adm in ADMINS:
+        with contextlib.suppress(TelegramAPIError):
+            await bot.send_message(adm, rv_admin_text(r), reply_markup=rv_admin_kb(rid))
 
 
-async def ub_finish(m: Message):
-    c = UB["client"]
-    set_meta("ub_session", c.session.save())
-    UB["ok"] = True
-    me = await c.get_me()
-    await m.answer(f"✅ Аккаунт подключён: {getattr(me, 'first_name', '')}. Подарки теперь уходят с него. "
-                   "Следи, чтобы на нём были звёзды (проверка: /ub_status).")
-
-
-@dp.message(Command("ub_login"), admin)
-async def ub_login(m: Message, command: CommandObject):
-    if not ub_configured():
-        return await m.answer("Нужны переменные TG_API_ID и TG_API_HASH (my.telegram.org → API development tools) "
-                              "и пакет telethon в requirements.txt.")
-    phone = (command.args or "").replace(" ", "")
-    if not re.fullmatch(r"\+?\d{9,15}", phone):
-        return await m.answer("/ub_login +79991234567: номер аккаунта, с которого будут уходить подарки")
-    phone = "+" + phone.lstrip("+")
-    if UB["client"]:
-        with contextlib.suppress(Exception):
-            await UB["client"].disconnect()
-    c = TelegramClient(StringSession(), int(API_ID), API_HASH)
-    await c.connect()
-    try:
-        sent = await c.send_code_request(phone)
-    except Exception as e:
-        return await m.answer(f"Не вышло запросить код: {e}")
-    UB.update(client=c, phone=phone, hash=sent.phone_code_hash, ok=False)
-    await m.answer("Код отправлен тебе в Telegram. Пришли его так: /ub_code 1 2 3 4 5 (цифры через пробел, "
-                   "иначе Telegram блокирует код). Сообщение с кодом я сразу удалю.")
-
-
-@dp.message(Command("ub_code"), admin)
-async def ub_code(m: Message, command: CommandObject):
-    with contextlib.suppress(Exception):
-        await m.delete()
-    c = UB["client"]
-    if not (c and UB["hash"]):
-        return await m.answer("Сначала /ub_login +номер")
-    try:
-        await c.sign_in(UB["phone"], re.sub(r"\D", "", command.args or ""), phone_code_hash=UB["hash"])
-    except tl_errors.SessionPasswordNeededError:
-        return await m.answer("Включён облачный пароль. Пришли его: /ub_2fa пароль (сообщение удалю).")
-    except Exception as e:
-        return await m.answer(f"Код не принят: {e}")
-    await ub_finish(m)
-
-
-@dp.message(Command("ub_2fa"), admin)
-async def ub_2fa(m: Message, command: CommandObject):
-    with contextlib.suppress(Exception):
-        await m.delete()
-    c = UB["client"]
-    if not c:
-        return await m.answer("Сначала /ub_login +номер")
-    try:
-        await c.sign_in(password=(command.args or "").strip())
-    except Exception as e:
-        return await m.answer(f"Пароль не принят: {e}")
-    await ub_finish(m)
-
-
-@dp.message(Command("ub_status"), admin)
-async def ub_status(m: Message):
-    if not ub_ready():
-        return await m.answer("Аккаунт не подключён: подарки уходят от бота. Подключить: /ub_login +номер")
-    bal = "?"
-    with contextlib.suppress(Exception):
-        st = await UB["client"](functions.payments.GetStarsStatusRequest(peer=tl_types.InputPeerSelf()))
-        bal = getattr(st.balance, "amount", st.balance)
-    me = await UB["client"].get_me()
-    by = q("SELECT via, COUNT(*) FROM withdrawals WHERE status='sent' GROUP BY via").fetchall()
-    await m.answer(f"✅ Аккаунт подключён: {getattr(me, 'first_name', '')}\n⭐ Звёзд на аккаунте: {bal}\n"
-                   "Выплачено подарков: " + (", ".join(f"{r[0] or 'bot'}: {r[1]}" for r in by) or "пока нет"))
-
-
-@dp.message(Command("ub_logout"), admin)
-async def ub_logout(m: Message):
-    if UB["client"]:
-        with contextlib.suppress(Exception):
-            await UB["client"].disconnect()
-    UB.update(client=None, ok=False)
-    q("DELETE FROM meta WHERE k='ub_session'")
-    await m.answer("Аккаунт отключён, подарки снова уходят от бота.")
+@dp.callback_query(F.data.regexp(r"^rv:(ok|no):\d+$"), admin)
+async def rv_mod(c: CallbackQuery, bot: Bot):
+    act, rid = c.data[3:].split(":")
+    r = q("SELECT * FROM reviews WHERE id=? AND status='pending'", int(rid)).fetchone()
+    if not r:
+        return await c.answer("Уже обработан", show_alert=True)
+    ok = act == "ok"
+    q("UPDATE reviews SET status=?, moderated=? WHERE id=?", "approved" if ok else "rejected", int(time.time()), r["id"])
+    await notify(bot, r["user_id"], "✅ Твой отзыв опубликован, спасибо!" if ok else "❌ Твой отзыв не прошёл модерацию.")
+    label = "✅ Опубликован" if ok else "❌ Отклонён"
+    with contextlib.suppress(TelegramAPIError):
+        await c.message.edit_text(f"{rv_admin_text(r)}\n\n{label}",
+                                  reply_markup=Kb(inline_keyboard=[[Btn(text="💬 Следующий на модерации", callback_data="adm:rv")]]))
+    await c.answer(label)
 
 
 # ======================= АДМИНКА =======================
@@ -1659,9 +1641,11 @@ def panel_text():
             + q("SELECT COUNT(*) FROM nft WHERE status IN ('new','paid')").fetchone()[0])
     freq = int(get_meta("bc_freq", "0") or 0)
     bc = f"каждые {dur(freq)}" if freq else "выключена"
+    pending_rv = q("SELECT COUNT(*) FROM reviews WHERE status='pending'").fetchone()[0]
     return (f"📊 Панель (время МСК)\n\n👥 Участников: {n}\n➕ Сегодня: {today}\n📅 За неделю: {week}\n"
             f"🚫 Заблокировали бота: {blocked}\n🤝 Засчитано рефералов: {refs}\n💰 Звёзд на балансах: {fmt(bal)}\n"
             f"⏳ Заявок на выводе: {wait}\n✅ Выведено за всё время: {fmt(withdrawn_total())}\n\n"
+            f"💬 Отзывов на модерации: {pending_rv}\n\n"
             f"📣 Рассылка: {bc}\n✉️ Текст: {get_meta('bc_text', DEFAULT_BC)}\n\n"
             f"Баланс человека: /user ID или /user @ник (или просто пришли ник)\n"
             f"Настройки наград: /xpanel · Прибыль: /profit · Состояние: /status")
@@ -1676,6 +1660,7 @@ def panel_kb():
         btns[:3], btns[3:],
         [Btn(text=("✅ " if freq == 0 else "") + "Выключить рассылку", callback_data="adm:bf:0")],
         [Btn(text="✏️ Изменить текст", callback_data="adm:bt"), Btn(text="✉️ Своё сообщение всем", callback_data="adm:bm")],
+        [Btn(text="💬 Отзывы на модерации", callback_data="adm:rv")],
         [Btn(text="⚙️ Награды и настройки", callback_data="adm:s")],
         [Btn(text="📈 Прибыль", callback_data="adm:eco")],
         [Btn(text="👥 Пользователи", callback_data="adm:u:0"), Btn(text="📄 CSV", callback_data="adm:x")]])
@@ -1746,12 +1731,13 @@ async def status_cmd(m: Message, bot: Bot):
     stars = None
     with contextlib.suppress(TelegramAPIError):
         stars = (await bot.get_my_star_balance()).amount
+    pending_wd = q("SELECT COUNT(*) FROM withdrawals WHERE status='pending'").fetchone()[0]
     mon = q("SELECT COUNT(*) FROM cl WHERE status IN ('hold','paid') AND created>?", int(time.time()) - MONITOR_H * 3600).fetchone()[0]
     await m.answer(
         f"🩺 Состояние\n{ok(MG_KEY)} MGram ключ · {ok(mg_secret and PUBLIC_URL)} MGram webhook (отписки), нужен /mgram_webhook\n"
         f"{ok(DB_KEY)} DarkBoost ключ · {ok(DB_SECRET and PUBLIC_URL)} DarkBoost webhook (включи его в @boosts_app)\n"
         f"{ok(CHANNEL)} Обязательный канал · {ok(PAYOUT_CHANNEL)} Канал выплат\n"
-        f"{ok(ub_ready())} Аккаунт для подарков (/ub_status) · MGram: {MG_ERR or 'без ошибок'}\n"
+        f"MGram: {MG_ERR or 'без ошибок'} · заявок на вывод ждут: {pending_wd}\n"
         f"Звёзды бота: {stars if stars is not None else '?'} ⭐ · долг пользователям: {fmt(q('SELECT COALESCE(SUM(balance),0) FROM users').fetchone()[0])}\n"
         f"Под наблюдением (отписки): {mon} заданий за {MONITOR_H} ч\n"
         f"Удержание: {HOLD_TXT} · вывод: {when_txt()}")
@@ -1840,7 +1826,18 @@ async def adm_cb(c: CallbackQuery, bot: Bot):
                                                   else "сообщения, оно уйдёт сразу всем") + " (или /cancel)")
     elif p[1] == "s":
         await show(c, SETTINGS_TEXT, settings_kb())
+    elif p[1] == "rv":
+        r = q("SELECT * FROM reviews WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
+        back = [Btn(text="🏠 Админка", callback_data="adm:home")]
+        if not r:
+            await show(c, "💬 Отзывов на модерации нет.", Kb(inline_keyboard=[back]))
+        else:
+            kb = rv_admin_kb(r["id"])
+            kb.inline_keyboard.append(back)
+            await show(c, rv_admin_text(r), kb)
     elif p[1] == "se":
+        if len(p) < 3 or p[2] not in SETTINGS:
+            return await c.answer()
         set_meta(f"await:{c.from_user.id}", "set:" + p[2])
         g, kind, label, e = SETTINGS[p[2]]
         hint = {"stars": "в звёздах, можно дробно (0.3)", "int": "целое число", "float": "число",
@@ -1915,10 +1912,9 @@ async def search_text(m: Message):
 
 @dp.message(Command("payouts"), admin)
 async def payouts_cmd(m: Message):
-    rows = q("SELECT * FROM withdrawals WHERE status IN ('pending','check') ORDER BY due").fetchall()
-    text = "\n".join(f"#{w['id']} · {w['user_id']} · {w['stars']} ⭐ · {w['status']} · через {dur(w['due'] - time.time())}"
-                     for w in rows) or "Заявок нет"
-    await m.answer(text + "\n\n/payout id now: отправить сейчас · /payout id cancel: отменить и вернуть звёзды")
+    rows = q("SELECT w.*, u.username, u.name FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id").fetchall()
+    text = "\n".join(f"№{w['id']} · {who_is({'username': w['username'], 'id': w['user_id']})} · {wd_label(w)}" for w in rows) or "Заявок нет"
+    await m.answer(text + "\n\n/payout номер done: отправил · /payout номер cancel: отклонить и вернуть звёзды")
 
 
 @dp.message(Command("payout"), admin)
@@ -1926,19 +1922,11 @@ async def payout_cmd(m: Message, command: CommandObject, bot: Bot):
     try:
         wid, act = (command.args or "").split()
         wid = int(wid)
-        assert act in ("now", "cancel")
+        assert act in ("done", "cancel")
     except (ValueError, AssertionError):
-        return await m.answer("/payout id now|cancel")
-    w = q("SELECT * FROM withdrawals WHERE id=? AND status IN ('pending','check')", wid).fetchone()
-    if not w:
-        return await m.answer("Заявка не найдена или уже обработана")
-    if act == "cancel":
-        with tx():
-            q("UPDATE withdrawals SET status='cancelled' WHERE id=?", wid)
-            add_balance(w["user_id"], w["stars"] * STAR, f"отмена вывода #{wid}")
-        return await m.answer("Отменено, звёзды возвращены")
-    q("UPDATE withdrawals SET status='pending' WHERE id=?", wid)
-    await m.answer(f"Результат: {await pay_withdrawal(bot, wid)}")
+        return await m.answer("/payout номер done|cancel")
+    r = await finish_withdrawal(bot, wid, act == "done")
+    await m.answer("Заявка не найдена или уже обработана" if r is None else ("Готово, человек уведомлён" if r == "sent" else "Отклонено, звёзды возвращены"))
 
 
 @dp.message(Command("nfts"), admin)
@@ -1994,22 +1982,9 @@ async def nft_cmd(m: Message, command: CommandObject, bot: Bot):
             q("UPDATE nft SET status='paid', price=?, updated=? WHERE id=?", price, now, nid)
     if not ok:
         return await m.answer(f"У юзера не хватает звёзд (баланс {fmt(get_user(uid)['balance'])}).")
-    auto = ""
-    if ub_ready():
-        u = get_user(uid)
-        try:
-            paid = await ub_buy_nft(n["link"].rstrip("/").rsplit("/", 1)[-1], uid, u["username"], price / STAR)
-            q("UPDATE nft SET status='done', updated=? WHERE id=?", int(time.time()), nid)
-            await notify(bot, uid, f"💎 Твой NFT по заявке №{nid} отправлен! Проверь профиль.")
-            await post_payout(bot, f"✅ Выплата NFT №{nid}\n👤 {mask_name(u)}\n💎 NFT")
-            return await m.answer(f"Куплено с твоего аккаунта за {paid} ⭐ и отправлено автоматически.")
-        except UbNoPeer:
-            auto = "\nАккаунт не нашёл пользователя (нет @username): купи и отправь вручную."
-        except Exception as e:
-            auto = f"\nАвтопокупка не удалась ({str(e)[:150]}): купи вручную."
     await notify(bot, uid, f"💎 Заявка на NFT #{nid} подтверждена. Списано {fmt(price)}.\n"
                            f"NFT отправим {NFT_TIME}, мы напишем, когда он будет у тебя.")
-    await m.answer(f"Списано {fmt(price)}.{auto} Купи NFT и отправь юзеру, потом /nft {nid} done")
+    await m.answer(f"Списано {fmt(price)}. Купи NFT, отправь человеку и нажми /nft {nid} done")
 
 
 @dp.message(Command("give"), admin)
@@ -2167,7 +2142,6 @@ async def main():
     bot = BOT_REF = Bot(TOKEN)
     if release_holds():
         logging.info("удержания сняты, звёзды переведены на баланс")
-    await ub_start()
     jobs = [asyncio.create_task(checker(bot)), asyncio.create_task(scheduler(bot))]
     if DB_SECRET or MG_KEY:
         app = web.Application()

@@ -1,16 +1,22 @@
-# Бот с заданиями и выводом подарками
+# Kot Free Stars: бот заданий со звёздами
 
-1. Создай бота в @BotFather.
-2. `pip install -r requirements.txt`
-3. `BOT_TOKEN=... ADMIN_ID=твой_id python bot.py`
-4. Добавь бота админом в канал рекламодателя (иначе подписку не проверить).
-5. `/addtask @channel https://t.me/channel 100` (100 = сколько подписчиков купили)
-6. `/topup 100` пополняет звёзды бота, `/stats` показывает долг юзерам и баланс, `/deltask 1` отключает задание.
+Задания: MGram (первым) → DarkBoost → свои. Звёзды сразу на баланс. Вывод: заявка уходит тебе и в канал выплат с юзернеймом, подарок отправляешь ты вручную и жмёшь «Отправил».
 
-Настройки наград лежат в начале bot.py. База: bot.db, делай бэкапы.
+## Переменные на хостинге (название и значение в разных полях)
+| Название | Значение |
+|---|---|
+| BOT_TOKEN | токен бота |
+| ADMIN_ID | 69161199799 (только этот ID видит админку и команды) |
+| MGRAM_API_KEY | ключ из @mgram (скрин «Как подключить API»), только сюда, в чат не слать |
+| PUBLIC_URL | https://bot-1797318368-1420-kot-stars.bothost.tech |
+| PAYOUT_CHANNEL | @юзернейм канала выплат (бот админ канала) |
+| REQUIRED_CHANNEL | @юзернейм канала обязательной подписки (необязательно) |
+| DATA_DIR | /app/data |
+| PORT | 8080 |
+Необязательные: DARKBOOST_KEY, DARKBOOST_SECRET, SUPPORT_USERNAME, BOT_USERNAME, MGRAM_WEBHOOK_SECRET.
 
-## DarkBoost
-1. Подключи бота в кабинете DarkBoost, скопируй API-ключ (Бот → Интеграция).
-2. Запуск: добавь `DARKBOOST_KEY=...` и `DARKBOOST_SECRET=...`.
-3. Webhook: `https://твой-домен/darkboost/webhook` (HTTPS через nginx/Caddy на порт 8080). Без него отписки не отслеживаются.
-4. Перед запуском проверь на их sandbox, что в ответе /tasks/check есть поле `rewarded` (ответ пишется в лог).
+## Проверка
+`/myid` (кто ты для бота), `/mgram_test` (отвечает ли MGram), `/mgram_webhook` (отписки), `/status`.
+
+## Команды админа
+`/admin` панель, `/xpanel` награды и настройки, `/profit` прибыль, `/payouts` заявки на вывод, `/payout номер done|cancel`, `/nfts`, `/nft номер цена|done|no`, `/user`, `/give`, `/partner`, `/export`, `/addtask @канал ссылка 100`, `/deltask`, `/topup`, `/cancel`.
